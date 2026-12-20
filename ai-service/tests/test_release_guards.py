@@ -49,11 +49,28 @@ def test_failure_has_no_payload_or_low_level_detail(monkeypatch, caplog):
 
 def test_both_queries_enforce_visibility_on_actual_rows(monkeypatch):
     """Execute the common WHERE clause with SQLite JSON. No pgvector performance claim."""
+    import re
+    from datetime import date
+    from app.services.qa_service import _business_today
+
+    def valid_window(category, start, end):
+        if start is None and end is None:
+            return category != "POLICY"
+        try:
+            lower, upper = date.fromisoformat(start), date.fromisoformat(end)
+            return (lower.isoformat() == start and upper.isoformat() == end
+                    and lower <= _business_today() <= upper)
+        except (TypeError, ValueError):
+            return False
+
     db = sqlite3.connect(":memory:")
+    db.create_function("regexp", 2, lambda pattern, value: bool(re.fullmatch(pattern, value)))
+    db.create_function("valid_window", 3, valid_window)
     db.executescript("""
         CREATE TABLE t_knowledge_doc(tenant_id text, doc_title text, version integer,
-            content_sha256 text, review_status text);
-        CREATE TABLE t_knowledge_chunk(id integer, tenant_id text, doc_title text, metadata text);
+            content_sha256 text, review_status text, category text DEFAULT 'GENERAL');
+        CREATE TABLE t_knowledge_chunk(id integer, tenant_id text, doc_title text, metadata text,
+            category text DEFAULT 'GENERAL');
     """)
     cases = [
         ("a","ok","APPROVED",1,"x"),("global","public","APPROVED",1,"x"),
@@ -64,9 +81,11 @@ def test_both_queries_enforce_visibility_on_actual_rows(monkeypatch):
     ]
     for i, (tenant,title,status,version,digest) in enumerate(cases):
         if status:
-            db.execute("INSERT INTO t_knowledge_doc VALUES (?,?,?,?,?)",(tenant,title,1,"x",status))
-        meta={"version":version,"contentSha256":digest} if version else {}
-        db.execute("INSERT INTO t_knowledge_chunk VALUES (?,?,?,?)",(i,tenant,title,json.dumps(meta)))
+            db.execute("INSERT INTO t_knowledge_doc(tenant_id,doc_title,version,content_sha256,review_status) "
+                       "VALUES (?,?,?,?,?)",(tenant,title,1,"a"*64,status))
+        meta={"version":version,"contentSha256":("a" if digest=="x" else "b")*64} if version else {}
+        db.execute("INSERT INTO t_knowledge_chunk(id,tenant_id,doc_title,metadata) VALUES (?,?,?,?)",
+                   (i,tenant,title,json.dumps(meta)))
 
     sqls=[]
     class Cursor:
@@ -85,11 +104,15 @@ def test_both_queries_enforce_visibility_on_actual_rows(monkeypatch):
     agent=retriever.KnowledgeRetriever(embedder=SimpleNamespace(embed_texts=lambda xs:[[0]]))
     asyncio.run(agent.search_hybrid("合成样本",tenant_id="a"))
     assert len(sqls)==2
-    from app.rag.visibility import VISIBLE_CHUNK
+    from app.rag.visibility import VISIBLE_CHUNK, VALID_WINDOW
     for sql in sqls:
         assert VISIBLE_CHUNK in sql
         assert sql.index(VISIBLE_CHUNK) < sql.index("LIMIT")
     predicate=VISIBLE_CHUNK.replace("%(tenant_id)s",":tenant_id").replace("d.version::text","CAST(d.version AS text)")
+    # PostgreSQL calendar expressions are executed directly in isolated_visibility_postgres.py.
+    predicate=predicate.replace(VALID_WINDOW,
+        "valid_window(c.category,c.metadata->>'validFrom',c.metadata->>'validUntil')")
+    predicate=predicate.replace("d.content_sha256 ~ ", "d.content_sha256 REGEXP ")
     # SQLite ->> returns a numeric scalar for JSON numbers. PostgreSQL ->> is text.
     predicate=predicate.replace("c.metadata->>'version'","CAST(c.metadata->>'version' AS text)")
     for tenant,expected in [("a",[0,1]),("global",[1]),("b",[1,2])]:
