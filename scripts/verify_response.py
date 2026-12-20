@@ -60,23 +60,41 @@ def is_citation(row):
     )
 
 
+def whole(value):
+    return type(value) is int and 0 <= value < 2**53
+
+
+def matches_catalog(item, shop):
+    """Require a usable H5 offer before either rehearsal can post an order."""
+    if not isinstance(item, dict):
+        return False
+    price = item.get("price")
+    return (
+        positive(item.get("id")) and item["id"] in (1001, 1002, 1003)
+        and item.get("skuCode") == "SKU" + str(item["id"]) and text(item.get("spuName"))
+        and item.get("tenantId") in (shop, "global") and item.get("status") == "ON_SALE"
+        and whole(item.get("version")) and whole(item.get("stock")) and item["stock"] > 0
+        and (item.get("stockAlert") is None or whole(item["stockAlert"]))
+        and all(item.get(k) is None or isinstance(item[k], str)
+                for k in ("unit", "origin", "category", "detail", "description", "imageUrl"))
+        and type(price) in (int, float) and 0.01 <= price < 10**10
+        and float(format(price, ".2f")) == price
+        and (item["id"] != 1001 or (price == 68 and item["tenantId"] == shop))
+    )
+
+
 def check_payload(op, payload):
     if not isinstance(payload, dict) or payload.get("code") != "00000":
         return False
     data = payload.get("data")
     if op == "products":
         shop = os.environ.get("TENANT_ID", "")
-        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", shop) or not isinstance(data, list) or len(data) != 3:
-            return False
-        for item in data:
-            if (not isinstance(item, dict) or not positive(item.get("id"))
-                    or item.get("skuCode") != "SKU" + str(item["id"])
-                    or item.get("tenantId") not in (shop, "global")
-                    or not positive(item.get("stock")) or item.get("status") != "ON_SALE"
-                    or type(item.get("price")) not in (float, int) or not 0 < item["price"] < 10**10
-                    or (item["id"] == 1001 and item["price"] != 68)):
-                return False
-        return {item["id"] for item in data} == {1001, 1002, 1003}
+        return (
+            bool(re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", shop)) and shop.lower() != "global"
+            and isinstance(data, list) and len(data) == 3
+            and all(matches_catalog(item, shop) for item in data)
+            and {item["id"] for item in data} == {1001, 1002, 1003}
+        )
     if not isinstance(data, dict):
         return False
     if op == "backend-health":

@@ -50,7 +50,7 @@ class Acceptance(unittest.TestCase):
     @patch.dict("os.environ", {"TENANT_ID": "fixture"}, clear=True)
     def test_each_product_checks_its_own_stock(self):
         rows=[{"skuCode":f"SKU{n}","id":n,"tenantId":"fixture","price":68,
-               "status":"ON_SALE","stock":3} for n in (1001,1002,1003)]
+               "status":"ON_SALE","stock":3,"version":0,"spuName":"合成商品"} for n in (1001,1002,1003)]
         self.assertTrue(check_payload("products",ok(rows)))
         for value in [0,None,False,-1]:
             bad=copy.deepcopy(rows)
@@ -60,6 +60,19 @@ class Acceptance(unittest.TestCase):
         for bad in [{"tenantId":"other"},{"tenantId":None},{"price":68.01},{"price":False},{"id":1002},{"id":"1001"}]:
             self.assertFalse(check_payload("products",ok([{**rows[0],**bad},*rows[1:]])))
         self.assertTrue(check_payload("products",ok([rows[0],{**rows[1],"tenantId":"global"},rows[2]])))
+
+        for field in ("version", "spuName"):
+            altered = copy.deepcopy(rows)
+            del altered[2][field]
+            self.assertFalse(check_payload("products",ok(altered)), field)
+        for change in ({"version":False}, {"version":-1}, {"version":2**53}, {"stock":2**53},
+                       {"price":0.001}, {"price":0.013}, {"spuName":"  "}, {"unit":False},
+                       {"stockAlert":-5}, {"category":[]}, {"detail":{}}):
+            altered = copy.deepcopy(rows)
+            altered[2].update(change)
+            self.assertFalse(check_payload("products",ok(altered)), str(change))
+        self.assertFalse(check_payload("products",ok([{**rows[0],"tenantId":"global"},*rows[1:]])))
+        self.assertTrue(check_payload("products",ok([*rows[:2],{**rows[2],"price":0.29,"stockAlert":0}])))
 
     def test_marketing_requires_persistence_and_review_state(self):
         record={"taskId":1,"copies":[{"channel":"MOMENTS","title":"test","content":"draft","call_to_action":"check"}],

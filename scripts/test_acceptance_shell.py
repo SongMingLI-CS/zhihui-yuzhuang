@@ -34,7 +34,7 @@ def fixtures(scenario):
         "health": {"state":"UP"},
         "backend": {"status":"UP","db":"UP"},
         "ai": {"status":"ok","database":"connected"},
-        "products":[dict(skuCode="SKU100"+str(i), id=1000+i, tenantId="fixture", price=68, stock=5, status="ON_SALE") for i in range(1,4)],
+        "products":[dict(skuCode="SKU100"+str(i), id=1000+i, tenantId="fixture", price=68, stock=5, status="ON_SALE", version=0, spuName="合成商品") for i in range(1,4)],
         "checkout":dict(order,queryToken=PROOF,replayed=False),
         "lookup":dict(order, fulfillmentStatus="PENDING",recipientPhoneMasked="***"),
         "qa":dict(mode="generated",answer="fictional[依据1]",citations=[citation]),
@@ -55,6 +55,12 @@ def fixtures(scenario):
         response["lookup"]["orderNo"] = "ORD" + "9"*21
     if scenario == "lookup_leak":
         response["lookup"]["queryToken"] = PROOF
+    if scenario == "missing_revision":
+        del response["products"][2]["version"]
+    if scenario == "shared_target":
+        response["products"][0]["tenantId"]="global"
+    if scenario == "fractional_price":
+        response["products"][1]["price"]=7.999
     if scenario == "wrong_price":
         response["products"][0]["price"]=68.01
     if scenario == "wrong_shop":
@@ -175,7 +181,7 @@ class OfflineShell(unittest.TestCase):
                 self.assertEqual(lines.count("POST checkout"),1)
             if scenario in {"no_shop","no_gateway"}:
                 self.assertFalse(lines)
-            if scenario in {"empty","wrong_shop","wrong_price","wrong_id","bad_backend","bad_ai","missing_db"}:
+            if scenario in {"empty","wrong_shop","wrong_price","wrong_id","missing_revision","shared_target","fractional_price","bad_backend","bad_ai","missing_db"}:
                 self.assertFalse(any(line.startswith("POST") for line in lines))
             if scenario in {"replay","http409","timeout","broken","wrong_order","lookup_leak"}:
                 self.assertNotIn("POST marketing", lines)
@@ -189,7 +195,7 @@ class OfflineShell(unittest.TestCase):
             ("verify_all_stack",["empty","wrong_price","wrong_shop","wrong_id","wrong_source","wrong_version","unreferenced_target",
                                  "refused","evidence","no_target","unverified_answer","missing_claim"]),
         ]:
-            for case in ["ok","replay","http409","timeout","broken","wrong_order","lookup_leak","bad_backend","bad_ai","missing_db","no_shop","no_gateway",*extra]:
+            for case in ["ok","missing_revision","shared_target","fractional_price","replay","http409","timeout","broken","wrong_order","lookup_leak","bad_backend","bad_ai","missing_db","no_shop","no_gateway",*extra]:
                 expected = 0 if case=="ok" else (2 if case.startswith("no_") else 1)
                 with self.subTest(script=script,scenario=case):
                     self.run_one(script,case,expected)
