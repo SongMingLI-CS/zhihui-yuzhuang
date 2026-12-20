@@ -9,6 +9,9 @@ const doc = { id: 1, title: '合成小麦观察指南', category: 'GENERAL', sou
 const h5 = 'http://127.0.0.1:5173/h5/';
 const pageOf = <T,>(items: T[]) => ({ items, page: 1, pageSize: 20, total: items.length, totalPages: items.length ? 1 : 0 });
 const reply = (data: unknown) => (route: Route) => route.fulfill({ json: ok(data) });
+const verifiedAnswer = { mode: 'generated', answer: '本周记录苗情。[依据1]',
+  citations: [{ tenantId, docTitle: doc.title, version: doc.version, contentSha256: doc.contentSha256,
+    pageNumber: 1, chunkText: '本周记录苗情。', similarityScore: 0.91 }] };
 const browserErrors = new WeakMap<Page, string[]>();
 
 test.beforeEach(async ({ page }) => {
@@ -48,9 +51,7 @@ test('B 端按已审核的资料检索，核对生成的全文后才能批准该
     reviewStatus: draft.review_status, createdBy: 'fixture', createdAt: '2026-01-02T00:00:00Z' };
   let generated = false;
   let approvals = 0;
-  await page.route('**/ai/v1/qa/ask', reply({ mode: 'generated', answer: '本周记录苗情。[依据1]',
-    citations: [{ tenantId, docTitle: doc.title, version: doc.version, contentSha256: doc.contentSha256,
-      pageNumber: 1, chunkText: '本周记录苗情。', similarityScore: 0.91 }] }));
+  await page.route('**/ai/v1/qa/ask', reply(verifiedAnswer));
   await page.route('**/ai/v1/marketing/generate', async route => {
     expect(route.request().postDataJSON()).toEqual(input);
     expect(Boolean(route.request().headers()['x-idempotency-key'])).toBe(true);
@@ -130,6 +131,7 @@ async function checkAccess(page: Page, dialog = false) {
 }
 
 test('验证受保护的工作台、检索对话框与 H5 有效页面无严重无障碍问题', async ({ page }) => {
+  await page.route('**/ai/v1/qa/ask', reply(verifiedAnswer));
   await page.route('**/api/v1/products*', reply([]));
   for (const [url, title] of [['/b/dashboard', '产业治理大盘'], ['/b/knowledge', '农技知识库'],
     ['/b/agents', '营销 Agent 协同台'], ['/b/orders', '订单与出库流水']]) {
@@ -143,7 +145,16 @@ test('验证受保护的工作台、检索对话框与 H5 有效页面无严重�
       await expect(drawer).toBeVisible();
       // Test the readable state after the slide-in, including users with reduced motion.
       await expect(drawer.locator('aside')).toHaveCSS('opacity', '1');
+      await expect(drawer.getByText(/每次独立检索已审核资料/)).toBeVisible();
+      await checkAccess(page, true);
+      await drawer.getByLabel('农技问题').fill('本周怎么记录苗情？');
+      await drawer.getByRole('button', { name: '检索', exact: true }).click();
       await expect(drawer.getByText(/检索分仅用于排序/)).toBeVisible();
+      const source = drawer.getByRole('button', { name: '查看依据 1', exact: true });
+      await source.click();
+      const original = drawer.locator('details[open]');
+      await expect(original.getByText('本周记录苗情。', { exact: true })).toBeVisible();
+      await expect(original.locator('summary')).toBeFocused();
       await checkAccess(page, true);
       await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click();
     }
