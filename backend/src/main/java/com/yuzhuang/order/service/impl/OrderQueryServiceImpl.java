@@ -83,7 +83,7 @@ public class OrderQueryServiceImpl implements OrderQueryService {
 
         long offset = (long) (p - 1) * size;
         List<Order> orders = orderMapper.selectList(
-                wrapper.orderByDesc(Order::getCreatedAt)
+                wrapper.orderByDesc(Order::getCreatedAt, Order::getId)
                         .last("LIMIT " + size + " OFFSET " + offset));
 
         List<OrderSummaryResponse> items = orders.stream().map(this::toSummary).toList();

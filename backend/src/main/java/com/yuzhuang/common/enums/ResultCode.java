@@ -45,6 +45,7 @@ public enum ResultCode {
     PRICE_CHANGED("B2005", "商品价格已变更，请刷新后确认", HttpStatus.CONFLICT),
     INTENT_MISMATCH("B2006", "购买信息或恢复凭证不一致，请核对原订单", HttpStatus.CONFLICT),
     PRODUCT_VERSION_CONFLICT("B2007", "商品已变更，请刷新后再编辑", HttpStatus.CONFLICT),
+    ORDER_ALLOCATION_CONFLICT("B2008", "暂时无法分配订单号，请保留原购买标识稍后核对", HttpStatus.CONFLICT),
     // ==================== C5 系统 / 依赖 ====================
     /** 系统内部错误兜底 */
     SYSTEM_ERROR("C5001", "系统繁忙，请稍后重试", HttpStatus.INTERNAL_SERVER_ERROR),

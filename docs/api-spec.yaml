@@ -249,7 +249,7 @@ paths:
           $ref: '#/components/responses/StandardErrorResponse'
         '404': { description: 商品已不可用 }
         '409':
-          description: B2001 库存不足，B2002 同键并发，B2003 已关闭，B2005 报价已变，B2006 内容或凭证不符
+          description: B2001 库存不足，B2002 同键并发，B2003 已关闭，B2005 报价已变，B2006 内容或凭证不符，B2008 订单号分配冲突须保留原购买标识重试
           content:
             application/json:
               schema:

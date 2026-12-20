@@ -1,6 +1,7 @@
 package com.yuzhuang.order.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yuzhuang.common.context.TenantContext;
@@ -24,7 +25,6 @@ import com.yuzhuang.order.service.OrderService;
 import com.yuzhuang.outbox.entity.OutboxEvent;
 import com.yuzhuang.outbox.mapper.OutboxEventMapper;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -43,7 +43,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * 特产下单交易编排实现。
  *
  * <p>事务边界：{@code checkout} 全程处于一个 {@code @Transactional} 中，
- * 依次完成幂等检查 → CAS 扣库存 → 订单/明细落库 → Outbox 事件落库，
+ * 依次完成意图占位 → CAS 扣库存 → 订单确认与明细落库 → Outbox 事件落库，
  * 任一步失败整体回滚（rollbackFor = Exception.class）。
  */
 @Slf4j
@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class OrderServiceImpl implements OrderService {
 
     /** Outbox 事件常量 */
+    private static final int MAX_ORDER_NUMBER_ATTEMPTS = 3;
     private static final String AGGREGATE_TYPE_ORDER = "ORDER";
     private static final String EVENT_TYPE_ORDER_CREATED = "ORDER_CREATED";
     private static final String OUTBOX_STATUS_PENDING = "PENDING";
@@ -96,24 +97,41 @@ public class OrderServiceImpl implements OrderService {
                     || idempotencyKey.contains(recovery)))) {
             throw new BusinessException(ResultCode.PARAM_ERROR, "购买标识或恢复凭证格式错误");
         }
-        // 1. 幂等前置校验：同租户同幂等键已有有效订单 → 直接回放，避免重复扣减与重复发事件
-        Order existing = orderMapper.selectOne(new LambdaQueryWrapper<Order>()
-                .eq(Order::getTenantId, tenantId)
-                .eq(Order::getIdempotencyKey, idempotencyKey));
+        Order existing = findIntent(tenantId, idempotencyKey);
         if (existing != null) {
-            if ((recovery != null && !QueryTokens.matches(recovery, existing.getQueryTokenHash()))
-                    || !sameIntent(request, existing)) {
-                throw new BusinessException(ResultCode.INTENT_MISMATCH);
-            }
-            if (!isReplayable(existing.getStatus())) {
-                throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "原订单已关闭，请核对订单");
-            }
-            return toResponse(existing, recovery, true);
+            return replay(request, existing);
         }
 
-        // Only the digest is stored. A modern client retains its own proof across retries.
-        String orderNo = generateOrderNo();
         String queryToken = recovery == null ? QueryTokens.generate() : recovery;
+        Order order = Order.builder()
+                .tenantId(tenantId)
+                .idempotencyKey(idempotencyKey)
+                .orderSource(request.getOrderSource())
+                .status(OrderStatus.STOCK_CONFIRMED)
+                .fulfillmentStatus(FulfillmentStatus.PENDING)
+                .recipientName(request.getReceiverAddress().getRecipientName().strip())
+                .recipientPhone(request.getReceiverAddress().getPhone())
+                .detailedAddress(request.getReceiverAddress().getDetailedAddress().strip())
+                .remark(normalizeRemark(request.getRemark()))
+                .queryTokenHash(QueryTokens.hash(queryToken))
+                .build();
+        // Reserve before touching SKU stock. A competing buyer with the same key may
+        // own the final unit. A second stock check must never hide that buyer's receipt.
+        for (int attempt = 1; ; attempt++) {
+            order.setOrderNo(generateOrderNo());
+            if (orderMapper.reserveCheckout(order) == 1) {
+                break;
+            }
+            Order winner = findIntent(tenantId, idempotencyKey);
+            if (winner != null) {
+                return replay(request, winner);
+            }
+            // No winning intent. Retry a generated number collision with the SAME key.
+            if (attempt == MAX_ORDER_NUMBER_ATTEMPTS) {
+                throw new BusinessException(ResultCode.ORDER_ALLOCATION_CONFLICT);
+            }
+        }
+        String orderNo = order.getOrderNo();
 
         // 3. 逐项 CAS 扣库存 + 计价（以数据库 SKU 实时价为唯一计价依据）
         List<OrderItem> items = new ArrayList<>(request.getItems().size());
@@ -142,42 +160,54 @@ public class OrderServiceImpl implements OrderService {
                     .build());
         }
 
-        // 4. 订单落库（idempotency_key 唯一索引为并发防重最后一道兜底）
         long startedAtMs = paymentWindow.nowMs();
-        Order order = Order.builder()
-                .paymentExpiresAtMs(paymentWindow.expiresAt(startedAtMs))
-                .tenantId(tenantId)
-                .orderNo(orderNo)
-                .idempotencyKey(idempotencyKey)
-                .orderSource(request.getOrderSource())
-                .totalAmount(totalAmount)
-                .status(OrderStatus.STOCK_CONFIRMED)
-                .fulfillmentStatus(FulfillmentStatus.PENDING)
-                .recipientName(request.getReceiverAddress().getRecipientName().strip())
-                .recipientPhone(request.getReceiverAddress().getPhone())
-                .detailedAddress(request.getReceiverAddress().getDetailedAddress().strip())
-                .remark(normalizeRemark(request.getRemark()))
-                .queryTokenHash(QueryTokens.hash(queryToken))
-                .createdAt(paymentWindow.localTime(startedAtMs))
-                .build();
-        try {
-            orderMapper.insert(order);
-        } catch (DuplicateKeyException e) {
-            // 并发同键恰同时通过前置检查：唯一索引拦截，整体回滚（含已扣库存）
-            log.warn("[order] concurrent duplicate checkout");
-            throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT);
-        }
+        order.setCreatedAt(paymentWindow.localTime(startedAtMs));
+        order.setPaymentExpiresAtMs(paymentWindow.expiresAt(startedAtMs));
+        order.setTotalAmount(totalAmount);
+        requireOne(orderMapper.update(null, new LambdaUpdateWrapper<Order>()
+                .eq(Order::getTenantId, tenantId)
+                .eq(Order::getOrderNo, orderNo)
+                .eq(Order::getIdempotencyKey, idempotencyKey)
+                .eq(Order::getStatus, OrderStatus.PENDING_PAY)
+                .set(Order::getStatus, OrderStatus.STOCK_CONFIRMED)
+                .set(Order::getTotalAmount, totalAmount)
+                .set(Order::getCreatedAt, order.getCreatedAt())
+                .set(Order::getPaymentExpiresAtMs, order.getPaymentExpiresAtMs())));
 
         // 5. 明细落库
         for (OrderItem item : items) {
-            orderItemMapper.insert(item);
+            requireOne(orderItemMapper.insert(item));
         }
 
         // 6. 构建并写入 Outbox 事件（与订单同事务，状态 PENDING）
-        outboxEventMapper.insert(buildOutboxEvent(order, items));
+        requireOne(outboxEventMapper.insert(buildOutboxEvent(order, items)));
 
         log.info("[order] checkout success");
         return toResponse(order, queryToken, false);
+    }
+
+    private static void requireOne(int affected) {
+        if (affected != 1) {
+            throw new BusinessException(ResultCode.SYSTEM_ERROR, "订单写入未完成");
+        }
+    }
+
+    private Order findIntent(String tenantId, String key) {
+        return orderMapper.selectOne(new LambdaQueryWrapper<Order>()
+                .eq(Order::getTenantId, tenantId)
+                .eq(Order::getIdempotencyKey, key));
+    }
+
+    private OrderCheckoutResponse replay(OrderCheckoutRequest request, Order existing) {
+        String recovery = request.getRecoveryToken();
+        if ((recovery != null && !QueryTokens.matches(recovery, existing.getQueryTokenHash()))
+                || !sameIntent(request, existing)) {
+            throw new BusinessException(ResultCode.INTENT_MISMATCH);
+        }
+        if (!isReplayable(existing.getStatus())) {
+            throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "原订单已关闭，请核对订单");
+        }
+        return toResponse(existing, recovery, true);
     }
 
     private static String normalizeRemark(String value) {

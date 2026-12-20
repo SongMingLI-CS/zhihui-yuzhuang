@@ -86,7 +86,8 @@ export function clearIntent(store: Storage, tenant: string, intent: PurchaseInte
 export function checkoutOutcome(code: string) {
   switch (code) {
     case 'B2001': return 'stock';
-    case 'B2002': return 'pending';
+    case 'B2002':
+    case 'B2008': return 'pending';
     case 'B2003': return 'closed';
     case 'B2005': return 'price';
     case 'B2006': return 'mismatch';

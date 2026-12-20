@@ -51,6 +51,7 @@ class IsolatedCommerceIT {
                 waitAcrossDeadline(f, sql, window);
                 simultaneousClosePaymentAndCancel(f, sql, window);
                 brokenLineDoesNotStarveOtherOrders(f, sql, window);
+                tiedOrderTimesHaveStablePages(f, sql);
             } finally {
                 f.close();
             }
@@ -318,6 +319,19 @@ class IsolatedCommerceIT {
                 .isEqualTo("CANCELLED");
         assertThat(sql.queryForObject("SELECT stock FROM t_product_sku WHERE id=?", Integer.class, sku))
                 .isEqualTo(3);
+    }
+
+    private void tiedOrderTimesHaveStablePages(OfflineCommerceTest f, JdbcTemplate sql) {
+        String first = f.checkout.checkout(request(f.id), "page-first").getOrderNo();
+        String second = f.checkout.checkout(request(f.id), "page-second").getOrderNo();
+        f.db.commit(true);
+        assertThat(sql.update("UPDATE t_order SET created_at=TIMESTAMP '2099-01-01 00:00:00' "
+                + "WHERE order_no IN (?,?)", first, second)).isEqualTo(2);
+        var query = new com.yuzhuang.order.service.impl.OrderQueryServiceImpl(f.orders, f.items);
+        assertThat(query.listOrders(TENANT, null, null, 1, 1).getItems())
+                .extracting(row -> row.getOrderNo()).containsExactly(second);
+        assertThat(query.listOrders(TENANT, null, null, 2, 1).getItems())
+                .extracting(row -> row.getOrderNo()).containsExactly(first);
     }
 
     private static void expect(String code, Runnable action) {

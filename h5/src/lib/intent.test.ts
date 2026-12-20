@@ -67,6 +67,7 @@ describe('purchase intent', () => {
     expect(checkoutOutcome('B2005')).toBe('price');
     expect(checkoutOutcome('A1004')).toBe('unavailable');
     expect(checkoutOutcome('B2002')).toBe('pending');
+    expect(checkoutOutcome('B2008')).toBe('pending');
     expect(checkoutOutcome('B2006')).toBe('mismatch');
     expect(checkoutOutcome('HTTP_409')).toBe('unknown');
     expect(checkoutOutcome('NETWORK_ERROR')).toBe('unknown');

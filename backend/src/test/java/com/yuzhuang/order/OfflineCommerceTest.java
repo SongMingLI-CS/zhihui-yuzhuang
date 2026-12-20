@@ -170,9 +170,14 @@ class OfflineCommerceTest {
     @Test
     void detailAndStockUseTheSameScopeAndCompareTheSubmittedPrice() {
         var query = new ProductQueryServiceImpl(products);
-        for (Long blocked : List.of(seed("shop-b", "ON_SALE"), seed(TENANT, "OFF_SHELF"))) {
+        var unavailable = List.of(seed("shop-b", "ON_SALE"), seed(TENANT, "OFF_SHELF"));
+        db.commit(true);
+        for (Long blocked : unavailable) {
             rejected("A1004", () -> query.getProductDetail(blocked));
             rejected("A1004", () -> checkout.checkout(request(blocked), "foreign"));
+            // A direct SqlSession has no Spring proxy. Mirror rollbackFor on each failure.
+            db.rollback(true);
+            assertThat(orders.selectCount(null)).isZero();
             assertThat(products.decreaseStockCas(TENANT, blocked, 1, PRICE)).isZero();
             assertThat(products.selectById(blocked).getStock()).isEqualTo(4);
         }
@@ -184,6 +189,7 @@ class OfflineCommerceTest {
         var bad = request(id);
         bad.getItems().get(0).setExpectedUnitPrice(BigDecimal.ONE);
         rejected("B2005", () -> checkout.checkout(bad, "price"));
+        db.rollback(true);
         rejected("A1001", () -> checkout.checkout(request(id), " "));
         assertThat(products.selectById(id).getStock()).isEqualTo(4);
         assertThat(orders.selectCount(null)).isZero();
