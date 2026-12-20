@@ -56,7 +56,7 @@ test('登录失败（A1002）时显示错误且停留在登录页', async ({ pag
   await page.getByLabel('用户名').fill('admin');
   await page.getByLabel('密码').fill('wrong-pass');
   await page.getByRole('button', { name: '登录' }).click();
-  await expect(page.getByRole('alert')).toContainText('用户名或密码错误');
+  await expect(page.locator('form').getByRole('alert')).toContainText('用户名或密码错误');
   await expect(page).toHaveURL(/\/b\/login$/);
 });
 
@@ -82,8 +82,8 @@ test('合作社登录后进入商家工作台，且不显示治理大盘入口',
 
   await expect(page).toHaveURL(/\/b\/merchant$/);
   // 下架商品仍可见（修复“下架即消失”）
-  await expect(page.getByText('已下架商品')).toBeVisible();
-  await expect(page.getByText('已下架', { exact: true })).toBeVisible();
+  await expect(page.getByRole('cell', { name: '已下架商品', exact: true })).toBeVisible();
+  await expect(page.getByRole('row').filter({ hasText: '已下架商品' }).getByText('已下架', { exact: true })).toBeVisible();
   // 合作社菜单不包含治理大盘
   await expect(page.getByRole('link', { name: /产业治理大盘/ })).toHaveCount(0);
 });
@@ -111,7 +111,7 @@ test('政府登录后进入 /b/gov 只读大屏（无商品/订单写操作入�
   await expect(page).toHaveURL(/\/b\/gov$/);
   await expect(page.getByText('区域产业治理（只读）')).toBeVisible();
   await expect(page.getByText(/数据更新时间/)).toBeVisible();
-  await expect(page.getByText(/统计口径/)).toBeVisible();
+  await expect(page.getByText('统计口径', { exact: true })).toBeVisible();
   // 只读：页面上不得出现写操作按钮
   await expect(page.getByRole('button', { name: /上架|下架|编辑|删除|发货|出库/ })).toHaveCount(0);
   await expect(page.getByRole('link', { name: /商品管理|订单与出库流水/ })).toHaveCount(0);
