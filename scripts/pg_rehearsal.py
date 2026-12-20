@@ -117,16 +117,28 @@ def client(args, program, *flags):
 def snapshot(db):
     result={key:[list(x) for x in db.execute(sql).fetchall()] for key,sql in CHECKS.items()}
     history=[(x[0],x[1],x[3]) for x in result["migration"]]
-    if (len(history) not in (7,8) or history!=[(str(i),"SQL",True) for i in range(1,len(history)+1)]
+    if (len(history) not in (7,8,9) or history!=[(str(i),"SQL",True) for i in range(1,len(history)+1)]
             or any(result[key]!=[[0]] for key in ANOMALIES)):
         raise ValueError("migration or reconciliation requires review")
     db.execute("SELECT security_revision FROM v_active_session WHERE FALSE")
     ledgers=dict(LEDGERS)
-    if len(history)==8:
+    if len(history)>=8:
         ledgers.update(DELIVERY_V8)
     elif any(db.execute("SELECT to_regclass(%s)",("public."+table,)).fetchone()[0]
              for table in ("t_event_inbox","t_event_quarantine","t_event_redrive")):
         raise ValueError("partially applied delivery migration")
+    if len(history)==9:
+        ledgers["deadlineLedger"] = """SELECT id,payment_expires_at_ms,close_failure_count,
+            close_retry_after_ms,pay_channel,pay_trade_no FROM t_order ORDER BY id"""
+        if not db.execute("""SELECT EXISTS (
+                SELECT 1 FROM pg_index i JOIN pg_class c ON i.indexrelid=c.oid
+                WHERE i.indrelid='public.t_order'::regclass AND i.indisvalid AND i.indisunique
+                AND c.relname='uk_order_channel_receipt')""").fetchone()[0]:
+            raise ValueError("migration or reconciliation requires review")
+    elif db.execute("""SELECT EXISTS (SELECT 1 FROM information_schema.columns
+            WHERE table_schema='public' AND table_name='t_order'
+              AND column_name IN ('payment_expires_at_ms','close_failure_count','close_retry_after_ms'))""").fetchone()[0]:
+        raise ValueError("migration or reconciliation requires review")
     for name,sql in ledgers.items():
         digest=hashlib.sha256()
         with db.cursor() as cur,cur.copy("COPY ("+sql+") TO STDOUT") as stream:

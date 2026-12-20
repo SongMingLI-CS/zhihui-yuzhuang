@@ -54,6 +54,13 @@ public class Order {
     /** 履约状态（出库流水维度） */
     private FulfillmentStatus fulfillmentStatus;
 
+    /** Created once. NULL means an unresolved legacy deadline. */
+    private Long paymentExpiresAtMs;
+
+    /** Failed timeout compensation attempts. Three failures require manual review. */
+    private Integer closeFailureCount;
+    private Long closeRetryAfterMs;
+
     /** 支付渠道（沙箱 SANDBOX / 后续真实渠道适配） */
     private String payChannel;
 

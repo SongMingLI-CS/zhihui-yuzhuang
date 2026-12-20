@@ -1,70 +1,28 @@
-# 支付/超时关单/库存回补 设计文档
+# 订单时限、演示记账和库存回补
 
-> 状态：已实现「演示沙箱 + 超时关单 + 幂等库存回补」；真实支付通道仅预留 Adapter 语义（未接资金）。
-> 关联契约：`docs/api-spec.yaml` `/orders/{orderNo}/pay/sandbox`；数据库迁移 `V2__add_order_payment_closure_columns.sql`。
+适用于 [V9](../backend/src/main/resources/db/migration/V9__order_deadlines_and_receipts.sql) 和本分支服务。记账只产生内部演示记录。没有支付机构回执、资金结算或退款。
 
-## 1. 问题背景（画布 P0）
-历史行为：checkout CAS 扣库存后**立即以 STOCK_CONFIRMED 落库并返回 30 分钟 expireTime**，但全仓没有任何支付回调/取消/退款/关单/库存回补逻辑。后果：
-- 30 分钟不支付的订单永久占用预留库存（资损/超卖风险随时间累积）；
-- 「支付」语义缺失，订单无法从 STOCK_CONFIRMED 前进到 PROCESSING（履约域）。
+## 判定依据
 
-## 2. 目标状态机（订单交易轴）
-```text
-PENDING_PAY ──(可选历史/占位)─────────────┐
-                                          ▼
-H5 checkout(CAS扣库存) ──> STOCK_CONFIRMED ──支付成功──> PROCESSING ──履约──> COMPLETED
-                              │  ▲                           │
-                              │  │                           │
-                              │  └── 超时(默认30min)          │
-                              └─────> CANCELLED(PAY_TIMEOUT)  │
-                                        ▲                     │
-                                        └──── 手动取消 ────────┘
-```
-- **STOCK_CONFIRMED = 库存已锁定、等待支付**（下单即锁定，防超卖）；
-- **支付成功** → 记录 `pay_channel / pay_trade_no / paid_at`，交易状态 → PROCESSING（进入履约轴）；
-- **超时未支付**（createdAt 早于 当前-30min 且 paid_at IS NULL）→ CANCELLED，`close_reason='PAY_TIMEOUT'`，并**按明细回补库存**；
-- 履约轴（PENDING→PICKING→READY→SHIPPED）独立推进，本设计不改变其语义。
+- 新单在库存核验与扣减后取一次数据库时间。把开始毫秒和配置时长的和写入 `payment_expires_at_ms`。配置须为正数，缺省 30 分钟。重试返回原期限，改配置只影响新单。展示时间按应用时区转换，截止比较只用毫秒。
+- 老单的空期限原样保留。自动任务不选取这类记录，模拟记账也拒绝。先经授权对账。核实未记账、未推进履约的订单可按原有权限手动取消。异常订单保留待核。
+- [PaymentWindow](../backend/src/main/java/com/yuzhuang/order/support/PaymentWindow.java) 对 PostgreSQL 用 `clock_timestamp()`。记账事务先锁订单行，再读时间，必须严格早于截止。判定点为持锁后的准入检查，不能据此声称提交完成一定早于截止。H2 的系统时钟只用于非生产测试。不同主机时区和数据库时钟同步要单独检查。
 
-## 3. 一致性设计（核心）
-### 3.1 关单 = 条件状态门（并发/多实例安全）
-只允许一次成功：
-```sql
-UPDATE t_order
-   SET status='CANCELLED', cancelled_at=now(), close_reason='PAY_TIMEOUT'
- WHERE tenant_id=? AND order_no=?
-   AND status='STOCK_CONFIRMED' AND paid_at IS NULL;   -- 影响行数 0 → 跳过
-```
-- 恰好 1 个线程影响 1 行并负责回补库存与写 Outbox；其余线程影响 0 行 → 直接跳过。
-- 因此**回补天然幂等**，无需独立幂等表（多实例部署同 DB 亦安全）。
-- 关单、库存回补、Outbox(`ORDER_CANCELLED`)同处一个事务。
+## 状态和事务
 
-### 3.2 库存回补（restoreStock）
-```sql
-UPDATE t_product_sku SET stock = stock + #{qty}, version = version + 1 WHERE id = ?
-```
-由 3.1 的状态门保证「只回补一次」；支付成功后订单进入 PROCESSING，**不再**被关单任务命中。
+| 动作 | 条件 | 成功后 |
+|---|---|---|
+| 创建 | 店铺可见、在售、价格与库存满足条件，同一购买意图只有一单 | STOCK_CONFIRMED / PENDING，写明细和 ORDER_CREATED |
+| 模拟记账 | demo 或 test 环境显式启用演示与沙箱，运营授权，固定 SANDBOX，未到截止 | PROCESSING / PENDING，写渠道、流水、时间和 ORDER_PAID |
+| 手动关闭 | 授权校验通过，未记账且未开始履约 | CANCELLED，原因 MANUAL_CANCEL，回补并写 ORDER_CANCELLED |
+| 超时关闭 | 扫描时间大于等于原截止，满足重试窗口和次数 | CANCELLED，原因 PAY_TIMEOUT，回补并写 ORDER_CANCELLED |
 
-### 3.3 支付入账（沙箱）与幂等
-`POST /orders/{orderNo}/pay/sandbox`（需 COOPERATIVE/VILLAGE JWT）：
-```sql
-UPDATE t_order SET status='PROCESSING', pay_channel=?, pay_trade_no=?, paid_at=now()
- WHERE tenant_id=? AND order_no=? AND status='STOCK_CONFIRMED' AND paid_at IS NULL;
-```
-- 影响 0 行时的分支：同渠道同 tradeNo 已支付 → 幂等回放成功；异流水号已支付 → 409 B2003 拒绝；CANCELLED → 404。
-- 写 Outbox(`ORDER_PAID`)。
-- 真实通道接入点：Adapter 将渠道回调验签后调用 `OrderPaymentClosureService.sandboxPay`（该方法即统一入账入口，仅需把 channel 换成真实渠道枚举）。
+[支付和关闭服务](../backend/src/main/java/com/yuzhuang/order/service/impl/OrderPaymentClosureServiceImpl.java) 要求订单处于 STOCK_CONFIRMED / PENDING，且渠道、流水、记账时间都为空才可推进。已记账的 PROCESSING 订单用相同渠道和流水重试可返回已有结果，不再生成事件。不同流水或同店同渠道另一单占用相同流水返回 B2003。查询用于快速拒绝，并发最终由唯一索引裁决。数据库已报告唯一性冲突时结束本次事务，不能继续在失败事务内查询。履约另由接单、备妥和出库操作推进。
 
-## 4. 定时任务
-- `OrderCloseScheduler`：`@Scheduled(fixedDelay)`，每 60s（可配）扫一批（默认 50），由 `yuzhuang.order-close.enabled` 控制。
-- 批次内逐单条件状态门，无锁表；单轮失败仅日志，下轮继续。
+## 失败恢复与排查
 
-## 5. 数据变更（Flyway）
-- `t_order` 新增 5 个可空列：`pay_channel VARCHAR(32)` / `pay_trade_no VARCHAR(64)` / `paid_at TIMESTAMP` / `cancelled_at TIMESTAMP` / `close_reason VARCHAR(32)`。
-- 全新建库由 V1（基线含列）+V2（IF NOT EXISTS 幂等跳过）；存量库经 baseline-on-migrate 打基线 V1 后由 V2 ALTER 补齐。
-- 测试 H2（schema-test.sql）同步加入同名字段。
+[定时任务](../backend/src/main/java/com/yuzhuang/order/scheduler/OrderCloseScheduler.java) 默认首次延迟 15 秒，完成后再等 60 秒，每批最多 50 笔。支持配置关闭。按原截止与主键排序筛选，逐笔在新事务内以订单号、租户、状态、原期限与失败次数做条件更新。只有成功者回补库存和写事件。明细缺失、数量无效、回补失败或事件写失败均应整体回滚。
 
-## 6. 残留风险与后续（真实通道化）
-- 真实支付需：渠道签名验签、支付回调公网网关、退款/对账定时、金额二次校验（沙箱未校验 amount）。
-- 「开始拣货（PENDING→PICKING）」入口尚未存在（与 M 端扫码发货同批立项），故支付后订单停留在 PROCESSING/PENDING 属预期待接续。
-- 手动取消（MANUAL_CANCEL）与关单复用同一回补路径，接口待后续补。
-- Web B 端「模拟支付成功」按钮可按本契约接入（`/orders/{orderNo}/pay/sandbox`），属 UI 阶段工作。
+失败后另起事务，仅在原条件仍成立时记一次失败。第一次等待 60 秒，第二次等待 300 秒，第三次后不再自动重试。业务状态和库存保持上次提交值。记录失败本身可能因数据库中断而失败，须监控调度异常、最老逾期单、空期限、异常支付组合与失败次数分布。这里没有自动工单、强制解锁或人工清零功能。持续锁等待仍可能拖慢扫描，生产前需要验证连接池与数据库锁超时。
+
+运维只在获准的受控副本上按状态与原因统计。发现重复流水时保留原始记录，停止迁移并交业务核查。对未定期限的老单、三次失败和不完整记账分别建账，核实商品归属、各行扣减与回补、交易状态和事件。禁止仅按订单总金额认定已对平。参见[迁移和恢复](../deploy/PRODUCTION.md)与[独立验证](LOCAL_VALIDATION.md)。

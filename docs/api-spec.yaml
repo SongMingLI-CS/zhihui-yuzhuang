@@ -1794,7 +1794,8 @@ components:
         expireTime:
           type: integer
           format: int64
-          description: 订单待支付超时毫秒时间戳
+          nullable: true
+          description: 建单时固化的到期毫秒时间戳，等号到期。旧单未经复核为 null，不允许模拟记账。
           example: 1725438280000
 
     # 订单分页响应（GET /orders）
@@ -2028,7 +2029,7 @@ components:
         tradeNo:
           type: string
           maxLength: 64
-          description: 渠道支付流水号（幂等去重键）
+          description: 同租户同模拟渠道内唯一，复用其他订单流水会返回冲突。
           example: "pay_trade_1725437380"
 
     # 支付沙箱响应模型

@@ -33,8 +33,8 @@ def prepare(args) -> str:
                       public.t_order_item, public.t_outbox_event, public.t_user IN EXCLUSIVE MODE""")
         history = db.execute("""SELECT version, type, success FROM public.flyway_schema_history
                                 WHERE version IS NOT NULL ORDER BY installed_rank""").fetchall()
-        if history != [(str(i), "SQL", True) for i in range(1, 9)]:
-            raise ValueError("expected a new, fully migrated V8 lab")
+        if history != [(str(i), "SQL", True) for i in range(1, 10)]:
+            raise ValueError("expected a new, fully migrated V9 lab")
         if db.execute("""SELECT EXISTS (SELECT 1 FROM public.t_user)
                            OR EXISTS (SELECT 1 FROM public.t_order)
                            OR EXISTS (SELECT 1 FROM public.t_order_item)
@@ -84,7 +84,7 @@ def main() -> int:
     try:
         status = prepare(args)
     except Exception:
-        print(json.dumps({"status": "stopped", "reason": "check isolated V8 target and empty lab"}))
+        print(json.dumps({"status": "stopped", "reason": "check isolated V9 target and empty lab"}))
         return 1
     print(json.dumps({"status": status, "skus": len(CATALOG), "users_created": 0}))
     return 0

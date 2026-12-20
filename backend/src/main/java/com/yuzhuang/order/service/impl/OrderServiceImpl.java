@@ -114,7 +114,6 @@ public class OrderServiceImpl implements OrderService {
         // Only the digest is stored. A modern client retains its own proof across retries.
         String orderNo = generateOrderNo();
         String queryToken = recovery == null ? QueryTokens.generate() : recovery;
-        LocalDateTime now = LocalDateTime.now();
 
         // 3. 逐项 CAS 扣库存 + 计价（以数据库 SKU 实时价为唯一计价依据）
         List<OrderItem> items = new ArrayList<>(request.getItems().size());
@@ -144,7 +143,9 @@ public class OrderServiceImpl implements OrderService {
         }
 
         // 4. 订单落库（idempotency_key 唯一索引为并发防重最后一道兜底）
+        long startedAtMs = paymentWindow.nowMs();
         Order order = Order.builder()
+                .paymentExpiresAtMs(paymentWindow.expiresAt(startedAtMs))
                 .tenantId(tenantId)
                 .orderNo(orderNo)
                 .idempotencyKey(idempotencyKey)
@@ -157,7 +158,7 @@ public class OrderServiceImpl implements OrderService {
                 .detailedAddress(request.getReceiverAddress().getDetailedAddress().strip())
                 .remark(normalizeRemark(request.getRemark()))
                 .queryTokenHash(QueryTokens.hash(queryToken))
-                .createdAt(now)
+                .createdAt(paymentWindow.localTime(startedAtMs))
                 .build();
         try {
             orderMapper.insert(order);
@@ -215,12 +216,11 @@ public class OrderServiceImpl implements OrderService {
 
     /** 组装响应：下单成功 status=STOCK_CONFIRMED，expireTime = 创建时刻 + 支付超时。 */
     private OrderCheckoutResponse toResponse(Order order, String queryToken, boolean replayed) {
-        long expireTime = paymentWindow.expiresAt(order.getCreatedAt());
         return OrderCheckoutResponse.builder()
                 .orderNo(order.getOrderNo())
                 .totalAmount(order.getTotalAmount())
                 .status(order.getStatus().name())
-                .expireTime(expireTime)
+                .expireTime(order.getPaymentExpiresAtMs())
                 .replayed(replayed)
                 .queryToken(queryToken)
                 .build();

@@ -250,6 +250,8 @@ class OrderPaymentClosureTest extends WebAuthTestSupport {
                 .recipientPhone("13800000000")
                 .detailedAddress("河南省周口市鹿邑县试量镇于庄村")
                 .remark("测试订单")
+                .paymentExpiresAtMs(createdAt.plusMinutes(30).atZone(java.time.ZoneId.systemDefault())
+                        .toInstant().toEpochMilli())
                 .createdAt(createdAt)
                 .build();
         orderMapper.insert(order);

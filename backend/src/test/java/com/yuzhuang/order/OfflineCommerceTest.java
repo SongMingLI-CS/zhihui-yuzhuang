@@ -60,7 +60,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class OfflineCommerceTest {
     static final String TENANT = "shop-a";
     static final BigDecimal PRICE = new BigDecimal("8.50");
-    static final PaymentWindow WINDOW = new PaymentWindow(7, true, new AppEnvironment("test", true));
+    static final PaymentWindow WINDOW = new PaymentWindow(7, true, new AppEnvironment("test", true), System::currentTimeMillis);
     static final PaymentSandboxPayRequest PAY = new PaymentSandboxPayRequest("SANDBOX", "fixture");
     SqlSessionFactory factory;
     SqlSession db;
@@ -105,7 +105,28 @@ class OfflineCommerceTest {
     }
 
     OrderPaymentClosureServiceImpl payment(PaymentWindow window) {
-        return new OrderPaymentClosureServiceImpl(orders, items, events, inventory, new ObjectMapper(), window);
+        return new OrderPaymentClosureServiceImpl(orders, items, events, inventory, new ObjectMapper(), window, txManager());
+    }
+
+    org.springframework.jdbc.datasource.DataSourceTransactionManager txManager() {
+        return new org.springframework.jdbc.datasource.DataSourceTransactionManager(
+                factory.getConfiguration().getEnvironment().getDataSource());
+    }
+
+    OrderPaymentClosureServiceImpl isolatedPayment(PaymentWindow window) {
+        var data = factory.getConfiguration().getEnvironment().getDataSource();
+        var config = new MybatisConfiguration(new Environment("closure",
+                new org.mybatis.spring.transaction.SpringManagedTransactionFactory(), data));
+        config.setMapUnderscoreToCamelCase(true);
+        config.addMapper(ProductSkuMapper.class);
+        config.addMapper(OrderMapper.class);
+        config.addMapper(OrderItemMapper.class);
+        config.addMapper(OutboxEventMapper.class);
+        var sessions = new org.mybatis.spring.SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(config));
+        return new OrderPaymentClosureServiceImpl(sessions.getMapper(OrderMapper.class),
+                sessions.getMapper(OrderItemMapper.class), sessions.getMapper(OutboxEventMapper.class),
+                new InventoryServiceImpl(sessions.getMapper(ProductSkuMapper.class)),
+                new ObjectMapper(), window, txManager());
     }
 
     @AfterEach
@@ -226,20 +247,23 @@ class OfflineCommerceTest {
         var order = checkout.checkout(request(id), "expire");
         var no = order.getOrderNo();
         for (var window : List.of(
-                new PaymentWindow(7, true, new AppEnvironment("prod", true)),
-                new PaymentWindow(7, true, new AppEnvironment("other", true)),
-                new PaymentWindow(7, true, new AppEnvironment("demo", false)),
-                new PaymentWindow(7, false, new AppEnvironment("test", true)))) {
+                new PaymentWindow(7, true, new AppEnvironment("prod", true), System::currentTimeMillis),
+                new PaymentWindow(7, true, new AppEnvironment("other", true), System::currentTimeMillis),
+                new PaymentWindow(7, true, new AppEnvironment("demo", false), System::currentTimeMillis),
+                new PaymentWindow(7, false, new AppEnvironment("test", true), System::currentTimeMillis))) {
             rejected("A1003", () -> payment(window).sandboxPay(TENANT, no, PAY));
         }
         var created = stored();
         assertThat(order.getExpireTime()).isEqualTo(created.getCreatedAt().plusMinutes(7)
                 .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
-        created.setCreatedAt(LocalDateTime.now().minusMinutes(8));
+        created.setPaymentExpiresAtMs(System.currentTimeMillis() - 1);
         orders.updateById(created);
         rejected("B2003", () -> payment.sandboxPay(TENANT, no, PAY));
-        assertThat(payment.closeExpiredOrders(3)).isOne();
-        assertThat(payment.closeExpiredOrders(3)).isZero();
+        db.commit(true);
+        var closer = isolatedPayment(WINDOW);
+        assertThat(closer.closeExpiredOrders(3)).isOne();
+        assertThat(closer.closeExpiredOrders(3)).isZero();
+        db.clearCache();
         assertThat(products.selectById(id).getStock()).isEqualTo(4);
         assertThat(events.selectCount(null)).isEqualTo(2);
     }
@@ -390,7 +414,7 @@ class OfflineCommerceTest {
                     var service = new OrderPaymentClosureServiceImpl(session.getMapper(OrderMapper.class),
                             session.getMapper(OrderItemMapper.class), session.getMapper(OutboxEventMapper.class),
                             new InventoryServiceImpl(session.getMapper(ProductSkuMapper.class)),
-                            new ObjectMapper(), WINDOW);
+                            new ObjectMapper(), WINDOW, txManager());
                     if (!start.await(10, TimeUnit.SECONDS)) {
                         throw new IllegalStateException("start timeout");
                     }
@@ -419,5 +443,113 @@ class OfflineCommerceTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void sandboxRejectsUnknownChannelEvenIfEnabled() {
+        var no = checkout.checkout(request(id), "channel-guard").getOrderNo();
+        rejected("A1001", () -> payment.sandboxPay(TENANT, no,
+                new PaymentSandboxPayRequest("OTHER", "fixture-channel")));
+        assertThat(stored().getPaidAt()).isNull();
+        assertThat(events.selectCount(null)).isOne();
+    }
+
+    @Test
+    void sandboxReceiptCannotAuthorizeTwoOrders() {
+        var one = checkout.checkout(request(id), "receipt-first").getOrderNo();
+        var two = checkout.checkout(request(id), "receipt-second").getOrderNo();
+        payment.sandboxPay(TENANT, one, PAY);
+        db.commit();
+        rejected("B2003", () -> payment.sandboxPay(TENANT, two, PAY));
+        db.rollback(true);
+        assertThat(events.selectCount(null)).isEqualTo(3);
+        assertThat(orders.selectList(null)).filteredOn(Order::hasPaymentRecord).hasSize(1);
+    }
+
+    @Test
+    void aReplayMustKeepTheOriginalDeadline() {
+        var first = checkout.checkout(request(id), "stored-timeout");
+        var reconfigured = new OrderServiceImpl(orders, items, events, inventory, new ObjectMapper(),
+                new PaymentWindow(1, true, new AppEnvironment("test", true), System::currentTimeMillis));
+        assertThat(reconfigured.checkout(request(id), "stored-timeout").getExpireTime())
+                .isEqualTo(first.getExpireTime());
+    }
+
+    @Test
+    void anExactDeadlineClosesOnceAndUnresolvedLegacyRowsAreNeverAutoCharged() {
+        var checkoutRow = checkout.checkout(request(id), "exact-clock");
+        long end = checkoutRow.getExpireTime();
+        var exact = new PaymentWindow(90, true, new AppEnvironment("test", true), () -> end);
+        db.commit(true);
+        rejected("B2003", () -> payment(exact).sandboxPay(TENANT, checkoutRow.getOrderNo(), PAY));
+        db.rollback(true);
+        var closer = isolatedPayment(exact);
+        assertThat(closer.closeExpiredOrders(1)).isOne();
+        assertThat(closer.closeExpiredOrders(1)).isZero();
+        db.clearCache();
+        assertThat(products.selectById(id).getStock()).isEqualTo(4);
+        assertThat(events.selectCount(null)).isEqualTo(2);
+
+        var old = checkout.checkout(request(id), "legacy-time");
+        orders.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<Order>()
+                .eq(Order::getOrderNo, old.getOrderNo())
+                .set(Order::getPaymentExpiresAtMs, null));
+        db.commit(true);
+        assertThat(checkout.checkout(request(id), "legacy-time").getExpireTime()).isNull();
+        rejected("B2003", () -> payment.sandboxPay(TENANT, old.getOrderNo(), PAY));
+        db.rollback(true);
+        assertThat(closer.closeExpiredOrders(2)).isZero();
+        assertThat(products.selectById(id).getStock()).isEqualTo(3);
+    }
+
+    @Test
+    void timeoutIsolatesBrokenLinesAndBacksOffWithoutRepeatedStockCredit() {
+        var bad = checkout.checkout(request(id), "broken");
+        var good = checkout.checkout(request(id), "healthy");
+        long boundary = Math.max(good.getExpireTime(), bad.getExpireTime());
+        var now = new java.util.concurrent.atomic.AtomicLong(boundary);
+        var clock = new PaymentWindow(1, true, new AppEnvironment("test", true), now::get);
+        // One valid item is credited before a failing restore. Both changes must roll back.
+        var line = items.selectList(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<
+                com.yuzhuang.order.entity.OrderItem>().eq(com.yuzhuang.order.entity.OrderItem::getOrderNo,
+                bad.getOrderNo())).get(0);
+        line.setId(null);
+        line.setSkuId(-7L);
+        items.insert(line);
+        db.commit(true);
+        var closer = isolatedPayment(clock);
+        assertThat(closer.closeExpiredOrders(2)).isOne();
+        assertThat(closer.closeExpiredOrders(2)).isZero();
+        db.clearCache();
+        var order = orders.selectOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<Order>()
+                .eq(Order::getOrderNo, bad.getOrderNo()));
+        assertThat(order.getCloseFailureCount()).isOne();
+        assertThat(order.getCloseRetryAfterMs()).isEqualTo(boundary + 60_000L);
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.STOCK_CONFIRMED);
+        for (int attempt = 2; attempt <= 4; attempt++) {
+            now.addAndGet(301_000L);
+            assertThat(closer.closeExpiredOrders(2)).isZero();
+            db.clearCache();
+            assertThat(orders.selectById(order.getId()).getCloseFailureCount()).isEqualTo(Math.min(attempt, 3));
+        }
+        assertThat(products.selectById(id).getStock()).isEqualTo(3);
+        assertThat(events.selectCount(null)).isEqualTo(3);
+    }
+
+    @Test
+    void incompletePaymentOrAdvancedFulfillmentCannotBeReusedOrCancelled() {
+        var no = checkout.checkout(request(id), "partial-receipt").getOrderNo();
+        var row = stored();
+        row.setPayChannel("SANDBOX");
+        orders.updateById(row);
+        rejected("B2003", () -> payment.sandboxPay(TENANT, no, PAY));
+        rejected("B2003", () -> payment.cancelOrder(TENANT, no, null));
+        orders.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<Order>()
+                .eq(Order::getOrderNo, no).set(Order::getPayChannel, null)
+                .set(Order::getFulfillmentStatus, FulfillmentStatus.PICKING));
+        rejected("B2003", () -> payment.sandboxPay(TENANT, no, PAY));
+        rejected("B2003", () -> payment.cancelOrder(TENANT, no, null));
+        assertThat(products.selectById(id).getStock()).isEqualTo(3);
+        assertThat(events.selectCount(null)).isOne();
     }
 }

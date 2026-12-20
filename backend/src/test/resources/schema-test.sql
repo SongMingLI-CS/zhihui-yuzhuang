@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS t_order (
     total_amount      NUMERIC(12, 2) NOT NULL DEFAULT 0,
     status            VARCHAR(32)   NOT NULL,
     fulfillment_status VARCHAR(32)  NOT NULL DEFAULT 'PENDING',
+    payment_expires_at_ms BIGINT CHECK (payment_expires_at_ms > 0),
+    close_failure_count INTEGER NOT NULL DEFAULT 0 CHECK (close_failure_count BETWEEN 0 AND 3),
+    close_retry_after_ms BIGINT NOT NULL DEFAULT 0 CHECK (close_retry_after_ms >= 0),
     pay_channel       VARCHAR(32),
     pay_trade_no      VARCHAR(64),
     paid_at           TIMESTAMP,
@@ -42,6 +45,7 @@ CREATE TABLE IF NOT EXISTS t_order (
     remark            VARCHAR(255),
     created_at        TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_t_order_no UNIQUE (order_no),
+    CONSTRAINT uk_order_channel_receipt UNIQUE (tenant_id, pay_channel, pay_trade_no),
     CONSTRAINT uk_t_order_idempotency UNIQUE (tenant_id, idempotency_key)
 );
 

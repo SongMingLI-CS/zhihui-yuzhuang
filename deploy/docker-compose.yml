@@ -5,7 +5,7 @@
 #   postgres:5432  redis:6379  backend:8080  ai-service:8000
 # 宿主机映射：Postgres 5433（容器内 5432）/ Redis 6379 / Nginx 80。
 #
-# Java 核心 schema 由 Flyway 唯一管理。先等待核心 V8 完成，再打开 AI 数据库。
+# Java 核心 schema 由 Flyway 唯一管理。先等待核心 V9 完成，再打开 AI 数据库。
 # 样例数据只在授权的空白演示库手工导入，进程启动不重放 V1 或种子。
 
 services:

@@ -2,6 +2,7 @@ package com.yuzhuang.order.dto;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
+import jakarta.validation.constraints.Pattern;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Getter;
@@ -23,6 +24,7 @@ public class PaymentSandboxPayRequest {
     /** 支付渠道标识（沙箱固定为 SANDBOX，预留真实渠道枚举） */
     @NotBlank(message = "支付渠道不能为空")
     @Size(max = 32)
+    @Pattern(regexp = "SANDBOX", message = "仅支持模拟记账")
     private String channel;
 
     /** 渠道支付流水号（支付幂等去重键） */

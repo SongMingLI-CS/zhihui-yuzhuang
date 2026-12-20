@@ -13,6 +13,11 @@ import com.yuzhuang.order.dto.OrderSummaryResponse;
 import com.yuzhuang.order.entity.Order;
 import com.yuzhuang.order.entity.OrderItem;
 import com.yuzhuang.order.enums.OrderStatus;
+import com.yuzhuang.order.enums.FulfillmentStatus;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 import com.yuzhuang.order.mapper.OrderItemMapper;
 import com.yuzhuang.order.mapper.OrderMapper;
 import com.yuzhuang.order.service.OrderPaymentClosureService;
@@ -59,19 +64,24 @@ public class OrderPaymentClosureServiceImpl implements OrderPaymentClosureServic
     private final ObjectMapper objectMapper;
 
     private final PaymentWindow paymentWindow;
+    private final TransactionTemplate independent;
+    private static final int MAX_FAILURES = 3;
 
     public OrderPaymentClosureServiceImpl(OrderMapper orderMapper,
                                           OrderItemMapper orderItemMapper,
                                           OutboxEventMapper outboxEventMapper,
                                           InventoryService inventoryService,
                                           ObjectMapper objectMapper,
-                                          PaymentWindow paymentWindow) {
+                                          PaymentWindow paymentWindow,
+                                          PlatformTransactionManager transactions) {
         this.orderMapper = orderMapper;
         this.orderItemMapper = orderItemMapper;
         this.outboxEventMapper = outboxEventMapper;
         this.inventoryService = inventoryService;
         this.objectMapper = objectMapper;
         this.paymentWindow = paymentWindow;
+        this.independent = new TransactionTemplate(transactions);
+        this.independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     @Override
@@ -80,8 +90,13 @@ public class OrderPaymentClosureServiceImpl implements OrderPaymentClosureServic
         if (!paymentWindow.sandboxAllowed()) {
             throw new BusinessException(ResultCode.FORBIDDEN, "当前环境未启用模拟记账");
         }
-        String channel = request.getChannel().trim();
-        String tradeNo = request.getTradeNo().trim();
+        if (request == null || !"SANDBOX".equals(request.getChannel())
+                || request.getTradeNo() == null || request.getTradeNo().isBlank()
+                || request.getTradeNo().length() > 64) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "模拟渠道或流水号不符合要求");
+        }
+        String channel = "SANDBOX";
+        String tradeNo = request.getTradeNo().strip();
 
         // Check time after acquiring the row lock, including any wait behind cancellation.
         Order order = orderMapper.selectOne(new LambdaQueryWrapper<Order>()
@@ -93,7 +108,8 @@ public class OrderPaymentClosureServiceImpl implements OrderPaymentClosureServic
         }
         // 已支付：同渠道同流水号幂等回放成功；不同流水号视为重复支付拒绝
         if (order.getPaidAt() != null) {
-            if (channel.equals(order.getPayChannel()) && tradeNo.equals(order.getPayTradeNo())) {
+            if (order.hasPaymentRecord() && channel.equals(order.getPayChannel())
+                    && tradeNo.equals(order.getPayTradeNo())) {
                 log.info("[order-pay] idempotent replay");
                 return toResponse(order);
             }
@@ -106,78 +122,132 @@ public class OrderPaymentClosureServiceImpl implements OrderPaymentClosureServic
             throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "当前订单状态不允许支付");
         }
 
-        LocalDateTime paidAt = LocalDateTime.now();
-        LocalDateTime cutoff = paymentWindow.cutoff(paidAt);
-        if (order.getCreatedAt() == null || !order.getCreatedAt().isAfter(cutoff)) {
-            throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "支付期限已过，请等待关单");
+        if (order.getFulfillmentStatus() != FulfillmentStatus.PENDING
+                || order.getPayChannel() != null || order.getPayTradeNo() != null) {
+            throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "订单记账条件不完整，请核对");
         }
-        int rows = orderMapper.update(null, new LambdaUpdateWrapper<Order>()
+        // Another order might commit the same receipt concurrently. The unique index is authoritative.
+        if (orderMapper.selectCount(new LambdaQueryWrapper<Order>()
                 .eq(Order::getTenantId, tenantId)
-                .eq(Order::getOrderNo, orderNo)
-                .eq(Order::getStatus, OrderStatus.STOCK_CONFIRMED)
-                .isNull(Order::getPaidAt)
-                .gt(Order::getCreatedAt, cutoff)
-                .set(Order::getStatus, OrderStatus.PROCESSING)
-                .set(Order::getPayChannel, channel)
-                .set(Order::getPayTradeNo, tradeNo)
-                .set(Order::getPaidAt, paidAt));
+                .eq(Order::getPayChannel, channel)
+                .eq(Order::getPayTradeNo, tradeNo)) > 0) {
+            throw receiptConflict();
+        }
+        long nowMs = paymentWindow.nowMs();
+        if (order.getPaymentExpiresAtMs() == null || nowMs >= order.getPaymentExpiresAtMs()) {
+            throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "订单已到期或期限未核准，无法记账");
+        }
+        int rows;
+        try {
+            rows = orderMapper.update(null, unpaid(tenantId, orderNo)
+                    .gt(Order::getPaymentExpiresAtMs, nowMs)
+                    .set(Order::getStatus, OrderStatus.PROCESSING)
+                    .set(Order::getPayChannel, channel)
+                    .set(Order::getPayTradeNo, tradeNo)
+                    .set(Order::getPaidAt, paymentWindow.localTime(nowMs)));
+        } catch (DuplicateKeyException conflict) {
+            // PostgreSQL has aborted this transaction. Never query inside the failed transaction.
+            throw receiptConflict();
+        }
         if (rows != 1) {
-            Order latest = findOrder(tenantId, orderNo);
-            if (latest.getPaidAt() != null
-                    && channel.equals(latest.getPayChannel()) && tradeNo.equals(latest.getPayTradeNo())) {
-                return toResponse(latest);
-            }
             throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "订单状态已变更，支付失败请刷新重试");
         }
-
         Order paid = findOrder(tenantId, orderNo);
-        outboxEventMapper.insert(buildEvent(paid, EVENT_ORDER_PAID));
+        writeEvent(paid, EVENT_ORDER_PAID);
         log.info("[order-pay] sandbox payment recorded");
         return toResponse(paid);
     }
 
+    private BusinessException receiptConflict() {
+        return new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "该模拟记账流水已使用");
+    }
+
+    private LambdaUpdateWrapper<Order> unpaid(String tenantId, String orderNo) {
+        return new LambdaUpdateWrapper<Order>()
+                .eq(Order::getTenantId, tenantId)
+                .eq(Order::getOrderNo, orderNo)
+                .eq(Order::getStatus, OrderStatus.STOCK_CONFIRMED)
+                .eq(Order::getFulfillmentStatus, FulfillmentStatus.PENDING)
+                .isNull(Order::getPaidAt)
+                .isNull(Order::getPayChannel)
+                .isNull(Order::getPayTradeNo);
+    }
+
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public int closeExpiredOrders(int limit) {
         if (limit <= 0) {
             throw new BusinessException(ResultCode.PARAM_ERROR, "关单批次上限必须大于 0");
         }
-        LocalDateTime cutoff = paymentWindow.cutoff(LocalDateTime.now());
+        long scanAt = paymentWindow.nowMs();
         List<Order> expired = orderMapper.selectList(new LambdaQueryWrapper<Order>()
+                .select(Order::getId, Order::getTenantId, Order::getOrderNo, Order::getPaymentExpiresAtMs,
+                        Order::getCloseFailureCount)
                 .eq(Order::getStatus, OrderStatus.STOCK_CONFIRMED)
+                .eq(Order::getFulfillmentStatus, FulfillmentStatus.PENDING)
                 .isNull(Order::getPaidAt)
-                .le(Order::getCreatedAt, cutoff)
-                .orderByAsc(Order::getCreatedAt)
+                .isNull(Order::getPayChannel)
+                .isNull(Order::getPayTradeNo)
+                .le(Order::getPaymentExpiresAtMs, scanAt)
+                .lt(Order::getCloseFailureCount, MAX_FAILURES)
+                .le(Order::getCloseRetryAfterMs, scanAt)
+                .orderByAsc(Order::getPaymentExpiresAtMs, Order::getId)
                 .last("LIMIT " + limit));
 
         int closed = 0;
-        LocalDateTime now = LocalDateTime.now();
         for (Order order : expired) {
-            String tenantId = order.getTenantId();
-            String orderNo = order.getOrderNo();
-            int rows = orderMapper.update(null, new LambdaUpdateWrapper<Order>()
-                    .eq(Order::getTenantId, tenantId)
-                    .eq(Order::getOrderNo, orderNo)
-                    .eq(Order::getStatus, OrderStatus.STOCK_CONFIRMED)
-                    .isNull(Order::getPaidAt)
-                    .le(Order::getCreatedAt, cutoff)
-                    .set(Order::getStatus, OrderStatus.CANCELLED)
-                    .set(Order::getCancelledAt, now)
-                    .set(Order::getCloseReason, CLOSE_REASON_PAY_TIMEOUT));
-            if (rows != 1) {
-                // 已被其他实例/线程关闭（条件状态门只允许一次成功），跳过避免重复回补
-                continue;
+            try {
+                if (Boolean.TRUE.equals(independent.execute(status -> closeOne(order, scanAt)))) {
+                    closed++;
+                }
+            } catch (RuntimeException failed) {
+                // The row transition, all line releases and the outbox insert have rolled back.
+                // A competing successful payment or closure prevents a stale worker recording a failure.
+                int next = order.getCloseFailureCount() + 1;
+                try {
+                    independent.executeWithoutResult(status -> {
+                        long retryAt = paymentWindow.nowMs() + (next == 1 ? 60_000L : 300_000L);
+                        int recorded = orderMapper.update(null, sameCandidate(order, scanAt)
+                                .set(Order::getCloseFailureCount, next)
+                                .set(Order::getCloseRetryAfterMs, retryAt));
+                        if (recorded == 1) {
+                            log.warn("[order-close] compensated transaction failed type={} attempt={} review={}",
+                                    failed.getClass().getSimpleName(), next, next >= MAX_FAILURES);
+                        }
+                    });
+                } catch (RuntimeException unavailable) {
+                    log.error("[order-close] retry schedule unavailable type={}", unavailable.getClass().getSimpleName());
+                }
             }
-            releaseStock(tenantId, orderNo);
-            Order closedOrder = findOrder(tenantId, orderNo);
-            outboxEventMapper.insert(buildEvent(closedOrder, EVENT_ORDER_CANCELLED));
-            closed++;
-            log.info("[order-close] closed expired");
-        }
-        if (closed > 0) {
-            log.info("[order-close] batch done, closed={}, cutoff={}", closed, cutoff);
         }
         return closed;
+    }
+
+    private LambdaUpdateWrapper<Order> sameCandidate(Order order, long scanAt) {
+        return unpaid(order.getTenantId(), order.getOrderNo())
+                .eq(Order::getId, order.getId())
+                .eq(Order::getPaymentExpiresAtMs, order.getPaymentExpiresAtMs())
+                .eq(Order::getCloseFailureCount, order.getCloseFailureCount())
+                .le(Order::getCloseRetryAfterMs, scanAt);
+    }
+
+    private boolean closeOne(Order order, long scanAt) {
+        int rows = orderMapper.update(null, sameCandidate(order, scanAt)
+                .le(Order::getPaymentExpiresAtMs, scanAt)
+                .set(Order::getStatus, OrderStatus.CANCELLED)
+                .set(Order::getCancelledAt, paymentWindow.localTime(paymentWindow.nowMs()))
+                .set(Order::getCloseReason, CLOSE_REASON_PAY_TIMEOUT));
+        if (rows == 0) {
+            return false;
+        }
+        releaseStock(order.getTenantId(), order.getOrderNo());
+        writeEvent(findOrder(order.getTenantId(), order.getOrderNo()), EVENT_ORDER_CANCELLED);
+        return true;
+    }
+
+    private void writeEvent(Order order, String type) {
+        if (outboxEventMapper.insert(buildEvent(order, type)) != 1) {
+            throw new BusinessException(ResultCode.SYSTEM_ERROR, "订单事件未保存");
+        }
     }
 
     @Override
@@ -188,13 +258,9 @@ public class OrderPaymentClosureServiceImpl implements OrderPaymentClosureServic
             throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "订单已支付或已关闭，无法取消");
         }
         String trimmedReason = (reason == null || reason.isBlank()) ? null : reason.trim();
-        int rows = orderMapper.update(null, new LambdaUpdateWrapper<Order>()
-                .eq(Order::getTenantId, tenantId)
-                .eq(Order::getOrderNo, orderNo)
-                .eq(Order::getStatus, OrderStatus.STOCK_CONFIRMED)
-                .isNull(Order::getPaidAt)
+        int rows = orderMapper.update(null, unpaid(tenantId, orderNo)
                 .set(Order::getStatus, OrderStatus.CANCELLED)
-                .set(Order::getCancelledAt, LocalDateTime.now())
+                .set(Order::getCancelledAt, paymentWindow.localTime(paymentWindow.nowMs()))
                 .set(Order::getCloseReason, CLOSE_REASON_MANUAL_CANCEL)
                 .set(Order::getCancelReason, trimmedReason));
         if (rows == 0) {
@@ -203,7 +269,7 @@ public class OrderPaymentClosureServiceImpl implements OrderPaymentClosureServic
         }
         releaseStock(tenantId, orderNo);
         Order cancelled = findOrder(tenantId, orderNo);
-        outboxEventMapper.insert(buildEvent(cancelled, EVENT_ORDER_CANCELLED));
+        writeEvent(cancelled, EVENT_ORDER_CANCELLED);
         log.info("[order-cancel] cancellation completed");
         return OrderSummaryResponse.builder()
                 .paymentRecorded(cancelled.hasPaymentRecord())
@@ -224,11 +290,14 @@ public class OrderPaymentClosureServiceImpl implements OrderPaymentClosureServic
     /** 按明细行原子回补 SKU 库存（必须在关单同一事务内）。 */
     private void releaseStock(String tenantId, String orderNo) {
         List<OrderItem> items = orderItemMapper.selectList(new LambdaQueryWrapper<OrderItem>()
-                .eq(OrderItem::getOrderNo, orderNo));
+                .eq(OrderItem::getOrderNo, orderNo).orderByAsc(OrderItem::getId));
         if (items.isEmpty()) {
             throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "缺少订单明细，已中止关单");
         }
         for (OrderItem item : items) {
+            if (item.getSkuId() == null || item.getQuantity() == null || item.getQuantity() < 1) {
+                throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "订单明细无效，已中止关单");
+            }
             inventoryService.restoreStock(tenantId, item.getSkuId(), item.getQuantity());
         }
     }
@@ -244,7 +313,7 @@ public class OrderPaymentClosureServiceImpl implements OrderPaymentClosureServic
     }
 
     private PaymentSandboxResponse toResponse(Order order) {
-        LocalDateTime paidAt = order.getPaidAt() != null ? order.getPaidAt() : LocalDateTime.now();
+        LocalDateTime paidAt = order.getPaidAt();
         return PaymentSandboxResponse.builder()
                 .orderNo(order.getOrderNo())
                 .status(order.getStatus().name())

@@ -16,7 +16,7 @@
 ## 环境和启动顺序
 
 1. 使用临时工作目录、仅回环监听的独立集群和新数据库。为迁移、应用、AI 与重投分开授予权限，禁止使用线上连接。分别核对主机、端口、数据库标识、集群标识与回环边界。备份演练另需独立目标集群。CI 不应继承个人配置或读取演示资料目录。
-2. 先运行 [业务 Flyway 脚本](../backend/src/main/resources/db/migration/) V1 至 V8。V7 增加会话修订和活动视图。V8 增加投递代次、持久收据、隔离、审计。校验历史及对象，第二次运行应无待执行迁移。只有 AI 对象、缺历史或版本不明时停止。不要自动基线，也不要同时运行历史初始化脚本。
+2. 先运行 [业务 Flyway 脚本](../backend/src/main/resources/db/migration/) V1 至 V9。V7 增加会话修订和活动视图。V8 增加投递代次、持久收据、隔离、审计。V9 固化下单期限，为同店同渠道的流水号建立唯一索引，并记录超时处理的失败次数和下次重试时间。校验历史及对象，第二次运行应无待执行迁移。只有 AI 对象、缺历史或版本不明时停止。不要自动基线，也不要同时运行历史初始化脚本。
 3. 需要订单验收时，在账户和业务初始化之前按下一节准备商品。迁移作业和首次启动建议分离。不得在已有用户、订单、消息的库中重放初始化。演示身份由隔离环境负责人单独建立。脚本没有默认可用账户。
 4. 在批准的环境准备 pgvector。先核实模型输出维度，在仓库根目录运行 `python -B ai-service/scripts/print_schema.py --dimension <实际维度>` 只生成 DDL，范围 1 至 2,000。管理员审查和执行后，核对向量类型、列维度、索引、模型版本、文档元数据与权限。禁止用 REAL[] 替代向量通过就绪检查。旧表改维度时要在副本上重建和重算。
 5. 配置隔离的 PostgreSQL、Redis 与模型替身。启动业务后端，核业务版本与数据库读写，再启动 AI 服务和两个前端。最后接同源代理。目录内已有匹配依赖时，后端用 `mvn -o test` 检查，两个前端分别执行 `npm run typecheck`、`npm test`、`npm run build`。锁定依赖缺失要记录阻断，禁止以不同版本试编译替代通过。AI 只选择使用合成输入的 pytest 用例。
@@ -24,7 +24,7 @@
 
 ## 一次性商品夹具
 
-[prepare_fixture.py](../scripts/prepare_fixture.py) 仅接受回环连接，要求专用库名匹配 `fixture_yz_[0-9a-f]{12,24}`、V1 至 V8 的连续成功 SQL 历史、已核准的集群和非公共店铺。使用已有 psycopg 及管理员准备的隔离角色。以下尖括号仅表示参数位置，不要把真实凭据写入命令行。
+[prepare_fixture.py](../scripts/prepare_fixture.py) 仅接受回环连接，要求专用库名匹配 `fixture_yz_[0-9a-f]{12,24}`、V1 至 V9 的连续成功 SQL 历史、已核准的集群和非公共店铺。使用已有 psycopg 及管理员准备的隔离角色。以下尖括号仅表示参数位置，不要把真实凭据写入命令行。
 
 ~~~text
 python -B scripts/prepare_fixture.py --source <一次性库> --port <端口> --cluster-id <来源集群编号> --user <夹具角色> --tenant <合成店铺> --approved-synthetic-fixture
@@ -36,7 +36,7 @@ python -B scripts/prepare_fixture.py --source <一次性库> --port <端口> --c
 
 - 以访客、合作社、村委、政府、平台管理员和已禁用身份分别核对。运营写入以服务端角色与所属租户为准。首改、禁用、撤权、改密、退出、跨页签、后退缓存恢复都需覆盖。公开接口仍然要检查店铺、对象证明以及携带会话写入的防护。使用同源的临时 HttpOnly 会话及对应 CSRF 头，禁止在截图、控制台或报告中输出认证内容。
 - H5 先读同店或公共可售商品，再按件数、预期单价和独立购买意图下单。变价一分需要重确认。重复同一意图不得二次扣减，不同载荷要冲突。应答丢失时用原恢复证明核对。旧键本身不能取回凭证。查单、找回、清理本机记录、取消和变更店铺要分别覆盖。共享设备完成后清理本店记录。
-- 模拟记账默认关闭。仅在独立验收进程同时满足 `yuzhuang.app-env` 为 demo 或 test、`yuzhuang.demo.enabled` 和 `yuzhuang.order.sandbox-enabled` 均为 true 时，具备运营角色的用户可调用 `POST /api/v1/orders/{orderNo}/pay/sandbox`，请求包含合成 channel 和唯一 tradeNo。采用专用测试客户端。页面没有替代真实支付的能力。验证过期、截止等号、等待锁跨过截止、重复流水和关单竞争。
+- 模拟记账默认关闭。仅在独立验收进程同时满足 `yuzhuang.app-env` 为 demo 或 test、`yuzhuang.demo.enabled` 和 `yuzhuang.order.sandbox-enabled` 均为 true 时，具备运营角色的用户可调用 `POST /api/v1/orders/{orderNo}/pay/sandbox`，channel 必须为 SANDBOX，tradeNo 为同店同渠道唯一的合成流水。采用专用测试客户端。页面没有替代真实支付的能力。验证过期、截止等号、等待锁跨过截止、重复流水和关单竞争。
 - 核对交易从 STOCK_CONFIRMED 到 PROCESSING，履约从 PENDING 经 PICKING、READY 到 SHIPPED。ABNORMAL 恢复后回到拣货。未入账、异店、跳步和旧回执不得显示成功。订单总数、近百单状态分布和其中可出库队列的分母不同。概览失败时查看明细，重试前先核对最终状态。
 - 治理按实际授权范围聚合。核对同名区域、跨分页、金额和件数、部分失败及导出审计。断线重连后应以最新授权快照纠偏。SSE 检查首帧、心跳、代理缓冲、连接回收与撤权。
 
@@ -64,17 +64,19 @@ Shell 反例测试需要 Bash 和 Python，Windows 可指定 BASH_EXE。合成 c
 
 压力测试另见 [负载说明](../scripts/loadtest/README.md)。需要真实 k6、网关与隔离库，预先冻结目标负载、预热、持续时间、成功率、延迟分位与资源预算。以库内新增订单、库存、重复意图、事件和错误分布重算。全部冲突、全部重放、缺少指标和空样本均不能通过。
 
-## 独立的 PostgreSQL 与 Redis 消息恢复测试
+## 独立的 PostgreSQL 与 Redis 交易和消息测试
 
-[IsolatedDeliveryIT](../backend/src/test/java/com/yuzhuang/order/IsolatedDeliveryIT.java) 须单独指定运行。常规 Offline 测试继续使用 H2。请在仓库的 backend 目录、依赖已经缓存的普通用户环境，给出本机已有工具的绝对路径。示例中的占位符需替换。仅限一次性合成环境。
+[IsolatedDeliveryIT](../backend/src/test/java/com/yuzhuang/order/IsolatedDeliveryIT.java) 和 [IsolatedCommerceIT](../backend/src/test/java/com/yuzhuang/order/IsolatedCommerceIT.java) 须显式指定。常规 Offline 测试继续使用 H2。请在仓库的 backend 目录、依赖已经缓存的普通用户环境，给出本机已有工具的绝对路径。示例中的占位符需替换。仅限一次性合成环境。
 
 ~~~text
-mvn -o -Dtest=IsolatedDeliveryIT "-Dfixture.pgBin=<PostgreSQL bin 绝对路径>" "-Dfixture.redisServer=<redis-server 可执行文件绝对路径>" test
+mvn -o "-Dtest=IsolatedDeliveryIT,IsolatedCommerceIT" "-Dfixture.pgBin=<PostgreSQL bin 绝对路径>" "-Dfixture.redisServer=<redis-server 可执行文件绝对路径>" test
 ~~~
 
-测试使用独立 JUnit 临时目录。它自行生成短期认证值，在本机回环启动两个空服务，核对 PostgreSQL 数据目录与 Redis 进程标识后才使用。不传入现有数据库地址，不复用应用配置。用 V1 到 V8 创建结构，本项不代替 Flyway 迁移验收。进程退出后核对服务已停止、临时目录已回收。不要归档临时配置和数据库文件。
+测试使用独立 JUnit 临时目录。它自行生成短期认证值，在本机回环启动两个空服务，核对 PostgreSQL 数据目录与 Redis 进程标识后才使用。不传入现有数据库地址，不复用应用配置。用 V1 到 V9 创建结构，本项不代替 Flyway 迁移验收。进程退出后核对服务已停止、临时目录已回收。不要归档临时配置和数据库文件。
 
-演练覆盖先入流后建组、SQL 确认前中断、重复建组、接管过期租约及迟到的旧发布者。随后用 51 个重复记录和 3 个异常记录组成 54 条待确认列表。在真实空闲阈值 60 秒之前不抢占，新消费者分两批回收至 4、0。必须只产生一个业务收据和一张订单，剩余库存为 3，隔离的原记录为 3。成功收据仅证明订阅确认，不代表实际发货或支付。测试至少需要一分钟，缺工具、端口冲突或身份核验错误必须失败。
+交易测试在独立连接中更改归属、售价与上架状态，核对混合购物袋全部回滚。核对丢失下单响应后的凭据恢复、两单争用同一流水、持锁跨截止、三路同时记账与手动和超时关闭，以及首笔明细损坏后的下一笔处理。此处直接调服务，浏览器、网络和代理需另验。更多细节见[交易时限与关单](payment-closeout-design.md)。
+
+消息演练覆盖先入流后建组、SQL 确认前中断、重复建组、接管过期租约及迟到的旧发布者。随后用 51 个重复记录和 3 个异常记录组成 54 条待确认列表。在真实空闲阈值 60 秒之前不抢占，新消费者分两批回收至 4、0。必须只产生一个业务收据和一张订单，剩余库存为 3，隔离的原记录为 3。成功收据仅证明订阅确认，不代表实际发货或支付。测试至少需要一分钟，缺工具、端口冲突或身份核验错误必须失败。
 
 ## 事件恢复与数据库回滚
 
