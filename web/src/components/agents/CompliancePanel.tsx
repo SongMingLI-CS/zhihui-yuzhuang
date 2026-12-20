@@ -65,7 +65,7 @@ export function CompliancePanel({ compliance, sourceName, sourcePoints = [] }: C
             <p className="num text-[34px] font-bold leading-none" style={{ color }}>
               {score}
             </p>
-            <p className="mt-1 text-[10px] tracking-wide text-slate-400">合规评分 / 100</p>
+            <p className="mt-1 text-[10px] tracking-wide text-slate-400">规则评分 / 100</p>
           </div>
         </div>
 
@@ -84,7 +84,7 @@ export function CompliancePanel({ compliance, sourceName, sourcePoints = [] }: C
           {compliance.passed ? (
             <Badge tone="green" dot>
               <BadgeCheck size={12} />
-              检测通过 · 未命中广告法敏感词
+              未命中当前词表 · 仍须人工核实
             </Badge>
           ) : (
             <Badge tone="red" dot>

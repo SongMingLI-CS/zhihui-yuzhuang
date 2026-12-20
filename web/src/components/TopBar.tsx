@@ -1,15 +1,16 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type Ref } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { Building2, Check, ChevronDown, Clock, Lock, LogIn, LogOut, MapPin, Menu, UserRound, Wifi } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { APP_TITLE } from '@/lib/config';
-import { DEFAULT_TENANT, getTenant, resolveTenant, setTenant, subscribeTenant, TENANT_OPTIONS, type TenantInfo } from '@/lib/tenant';
+import { DEFAULT_TENANT, getTenant, setTenant, subscribeTenant, TENANT_OPTIONS, type TenantInfo } from '@/lib/tenant';
 import { useLinkHealth, type LinkHealth } from '@/lib/useLinkHealth';
 import { formatTime } from '@/lib/format';
-import { getStoredUser, persistUser, setCurrentUser, subscribeAuth } from '@/lib/auth';
+import { getCurrentUser, signalSessionChange, setCurrentUser, subscribeAuth } from '@/lib/auth';
+import { useQueryClient } from '@tanstack/react-query';
 import { setAccessToken, logout as apiLogout } from '@/lib/http';
 import type { UserInfo } from '@/lib/types';
 import { navItemsForRole } from './navItems';
@@ -30,14 +31,16 @@ function Dot({ state }: { state: string }) {
   return <span className={cn('h-1.5 w-1.5 rounded-full', cls)} />;
 }
 
-export function TopBar({ onMenuOpen, menuButtonRef }: { onMenuOpen: () => void; menuButtonRef: RefObject<HTMLButtonElement> }) {
+export function TopBar({ onMenuOpen, menuButtonRef }: { onMenuOpen: () => void; menuButtonRef: Ref<HTMLButtonElement> }) {
   const pathname = usePathname();
   const health = useLinkHealth();
   const [tenant, setTenantState] = useState<TenantInfo>(() => getTenant());
   const [pickerOpen, setPickerOpen] = useState(false);
   const [now, setNow] = useState<Date | null>(null);
-  const [user, setUser] = useState<UserInfo | null>(null);
+  const [user, setUser] = useState<UserInfo | null>(getCurrentUser);
   const router = useRouter();
+  const queryClient = useQueryClient();
+  const [logoutError, setLogoutError] = useState(false);
   const pickerRef = useRef<HTMLDivElement>(null);
 
   // 订阅租户外部存储变化（axios 拦截器同步读取）
@@ -45,16 +48,8 @@ export function TopBar({ onMenuOpen, menuButtonRef }: { onMenuOpen: () => void; 
 
   // 认证态：初始化并订阅（顶栏用户区 / 登录页共享）
   useEffect(() => {
-    setUser(getStoredUser());
+    setUser(getCurrentUser());
     return subscribeAuth((u) => setUser(u));
-  }, []);
-
-  // 受保护端点租户取 JWT tenantId：登录态下租户选择器应锁定为账号所属租户
-  useEffect(() => {
-    const stored = getStoredUser();
-    if (stored && getTenant().id !== stored.tenantId) {
-      setTenant(resolveTenant(stored.tenantId));
-    }
   }, []);
 
   // 时钟
@@ -86,7 +81,7 @@ export function TopBar({ onMenuOpen, menuButtonRef }: { onMenuOpen: () => void; 
   const active = useMemo(() => {
     const items = navItemsForRole(user?.role);
     const item = items.find((n) => n.href === pathname);
-    return item ?? items[0] ?? navItemsForRole(undefined)[0];
+    return item ?? items[0] ?? { short: '工作台', description: '正在核验角色权限' };
   }, [pathname, user?.role]);
 
   const chooseTenant = (t: TenantInfo) => {
@@ -99,10 +94,12 @@ export function TopBar({ onMenuOpen, menuButtonRef }: { onMenuOpen: () => void; 
       // 服务端清除会话 Cookie（HttpOnly）
       await apiLogout();
     } catch {
-      // 登出接口失败不阻断前端清理
+      setLogoutError(true);
+      return;
     }
+    queryClient.clear();
     setAccessToken(null);
-    persistUser(null);
+    signalSessionChange();
     setCurrentUser(null);
     setTenant(DEFAULT_TENANT);
     router.replace('/login');
@@ -210,6 +207,7 @@ export function TopBar({ onMenuOpen, menuButtonRef }: { onMenuOpen: () => void; 
       </div>
 
       {/* 用户区 */}
+      {logoutError && <span role="alert" className="text-xs text-red-700">退出未确认，请重试</span>}
       {user ? (
         <div className="flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2 shadow-sm">
           <span className="grid h-6 w-6 shrink-0 place-items-center rounded-lg bg-brand-50 text-brand-600">

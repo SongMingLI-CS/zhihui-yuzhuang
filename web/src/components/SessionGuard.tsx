@@ -2,61 +2,97 @@
 
 import { useEffect, useState, type ReactNode } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
-import { fetchMe } from '@/lib/http';
-import { getStoredUser, persistUser, setCurrentUser } from '@/lib/auth';
-
-/**
- * 路由级会话守卫（阶段 A P0-5）。
- *
- * <p>在 `/b/*` 全量生效：未登录/会话过期时直接进入登录页（由 next/navigation 按 basePath
- * 解析为 `/b/login`），不再等待业务 API 401；页面刷新后凭 HttpOnly 会话 Cookie
- * 调用 `/auth/me` 恢复登录态。
- *
- * <p>注意：本守卫只用于体验与跳转，<b>真正的授权由后端强制</b>（前端隐藏不构成授权）。
- */
-const PUBLIC_PATHS = ['/login', '/change-password'];
+import { fetchMe, setAccessToken, toApiError } from '@/lib/http';
+import { destination, getCurrentUser, SESSION_SIGNAL, sessionChanged, setCurrentUser, subscribeAuth } from '@/lib/auth';
+import { DEFAULT_TENANT, resolveTenant, setTenant } from '@/lib/tenant';
 
 export function SessionGuard({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const [ready, setReady] = useState(false);
+  const cache = useQueryClient();
+  const [verified, setVerified] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    if (PUBLIC_PATHS.includes(pathname)) {
-      setReady(true);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      const stored = getStoredUser();
-      if (stored) {
-        setCurrentUser(stored);
-        setReady(true);
-        return;
-      }
+    let generation = 0;
+    const reset = () => {
+      setVerified(null);
+      setAccessToken(null);
+      cache.clear();
+      setCurrentUser(null);
+      setTenant(DEFAULT_TENANT);
+    };
+    const check = async () => {
+      const ticket = ++generation;
+      setFailed(false);
       try {
         const me = await fetchMe();
-        if (cancelled) return;
-        persistUser(me);
+        if (ticket !== generation) return;
+        const next = destination(pathname, me);
+        if (next === '/login') {
+          reset();
+          router.replace(next);
+          return;
+        }
+        if (sessionChanged(getCurrentUser(), me)) cache.clear();
+        setTenant(resolveTenant(me.tenantId));
         setCurrentUser(me);
-        setReady(true);
-      } catch {
-        if (!cancelled) router.replace('/login');
+        if (next) router.replace(next);
+        else setVerified(pathname);
+      } catch (error) {
+        if (ticket !== generation) return;
+        const status = toApiError(error).httpStatus;
+        reset();
+        if (status === 401 || status === 403) router.replace('/login');
+        else setFailed(true);
       }
-    })();
-    return () => {
-      cancelled = true;
     };
-  }, [pathname, router]);
+    const stop = subscribeAuth((user) => {
+      if (user === null) {
+        ++generation;
+        setVerified(null);
+        cache.clear();
+      }
+    });
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== SESSION_SIGNAL && event.key !== null) return;
+      reset();
+      void check();
+    };
+    const onShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        reset();
+        void check();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('pageshow', onShow);
+    void check();
+    return () => {
+      ++generation;
+      stop();
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('pageshow', onShow);
+    };
+  }, [pathname, router, cache, attempt]);
 
-  if (!ready) {
-    return (
-      <div className="flex h-dvh items-center justify-center gap-3 text-slate-400">
-        <Loader2 size={22} className="animate-spin text-brand-500" />
-        <span className="text-sm">正在校验登录态…</span>
-      </div>
-    );
-  }
-  return <>{children}</>;
+  if (verified === pathname) return <>{children}</>;
+  return (
+    <div className="flex h-dvh items-center justify-center gap-3 text-slate-600" role="status">
+      {failed ? (
+        <>
+          暂时无法核验登录状态
+          <button className="text-brand-700 underline" onClick={() => setAttempt((n) => n + 1)}>重试</button>
+        </>
+      ) : (
+        <>
+          <Loader2 size={22} className="animate-spin text-brand-500" />
+          <span className="text-sm">正在校验登录状态…</span>
+        </>
+      )}
+    </div>
+  );
 }

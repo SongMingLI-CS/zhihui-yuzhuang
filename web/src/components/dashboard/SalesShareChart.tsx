@@ -7,7 +7,7 @@ import type { SalesShareItem } from '@/lib/demo';
 import { formatYuan } from '@/lib/format';
 import echarts from '@/lib/charts';
 
-/** 图表 B：于庄特色产品销售占比（ECharts 环形图 + 右侧明细） */
+/** 图表 B：榜内订单金额占比（ECharts 环形图 + 右侧明细） */
 export function SalesShareChart({ data, height = 220 }: { data: SalesShareItem[]; height?: number }) {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
@@ -29,7 +29,7 @@ export function SalesShareChart({ data, height = 220 }: { data: SalesShareItem[]
       },
       series: [
         {
-          name: '销售占比',
+          name: '榜内金额占比',
           type: 'pie',
           radius: ['56%', '78%'],
           center: ['50%', '52%'],
@@ -54,7 +54,7 @@ export function SalesShareChart({ data, height = 220 }: { data: SalesShareItem[]
           <div style={{ height }} className="animate-pulse rounded-xl bg-slate-100" />
         )}
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center pb-2 text-center">
-          <span className="text-[10px] text-slate-400">助农销售额</span>
+          <span className="text-[10px] text-slate-400">榜内订单金额</span>
           <span className="num text-sm font-bold text-slate-800">{formatYuan(total)}</span>
         </div>
       </div>

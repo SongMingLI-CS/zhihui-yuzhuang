@@ -1,7 +1,7 @@
 import axios, { type AxiosResponse } from 'axios';
-import { AI_BASE, API_BASE, AI_QA_TIMEOUT, AI_MARKETING_TIMEOUT, AI_STREAMING_ENABLED, BASE_PATH, GATEWAY_BASE } from './config';
+import { AI_BASE, API_BASE, AI_QA_TIMEOUT, AI_MARKETING_TIMEOUT, BASE_PATH, GATEWAY_BASE } from './config';
 import { getTenant } from './tenant';
-import { persistUser, setCurrentUser } from './auth';
+import { setCurrentUser, signalSessionChange } from './auth';
 import type {
   AgriQARequest,
   AgriQAResponse,
@@ -17,6 +17,8 @@ import type {
   ProductUpsertRequest,
   DashboardSummary,
   KnowledgeDocMeta,
+  KnowledgeRevision,
+  KnowledgePreview,
   KnowledgeDeleteResult,
   KnowledgeUploadResult,
   UserInfo,
@@ -26,6 +28,7 @@ import type {
   AdminUser,
   MarketingTaskPage,
   MarketingTaskItem,
+  MarketingTaskDetail,
   MarketingReviewStatus,
   EventItem,
 } from './types';
@@ -55,8 +58,10 @@ let accessToken: string | null = null;
 export function setAccessToken(token: string | null): void {
   accessToken = token;
   if (typeof window !== 'undefined') {
-    // 清理历史版本遗留的 localStorage 令牌
-    window.localStorage.removeItem(LEGACY_TOKEN_KEY);
+    try {
+      window.localStorage.removeItem(LEGACY_TOKEN_KEY);
+      window.localStorage.removeItem('yuzhuang.user');
+    } catch { /* the backend will revalidate the cookie */ }
   }
 }
 
@@ -67,11 +72,17 @@ export function getAccessToken(): string | null {
 /** 读取 CSRF 双提交 Cookie（非 HttpOnly，服务端写入）。 */
 export function readCsrfCookie(): string | null {
   if (typeof document === 'undefined') return null;
-  const match = document.cookie.split('; ').find((row) => row.startsWith('yz_csrf='));
-  return match ? decodeURIComponent(match.split('=').slice(1).join('=')) : null;
+  const matches = document.cookie.split(';').map((row) => row.trim()).filter((row) => row.startsWith('yz_csrf='));
+  if (matches.length !== 1) return null;
+  const match = matches[0];
+  try { return decodeURIComponent(match.slice('yz_csrf='.length)) || null; } catch { return null; }
 }
 
 http.interceptors.request.use((config) => {
+  if (typeof window !== 'undefined' &&
+      new URL(config.url ?? '', window.location.href).origin !== window.location.origin) {
+    throw new ApiError('请使用同源管理网关');
+  }
   config.headers.set('X-Tenant-Id', getTenant().id);
   if (accessToken) config.headers.set('Authorization', `Bearer ${accessToken}`);
   const method = (config.method ?? 'get').toUpperCase();
@@ -95,11 +106,12 @@ http.interceptors.response.use(undefined, (error) => {
     status === 401 &&
     body?.code === 'A1002' &&
     typeof url === 'string' &&
-    !url.includes('/auth/login') &&
+    !url.includes('/auth/login') && !url.includes('/auth/password/change') &&
+    !url.includes('/auth/me') &&
     typeof window !== 'undefined'
   ) {
     setAccessToken(null);
-    persistUser(null);
+    signalSessionChange();
     setCurrentUser(null);
     const loginPath = `${BASE_PATH}/login`;
     if (!window.location.pathname.startsWith(loginPath)) {
@@ -150,15 +162,17 @@ export async function fetchMe(): Promise<UserInfo> {
 
 /** 登出：服务端清除会话 Cookie。 */
 export async function logout(): Promise<void> {
-  await http.post<ApiResponse<{ loggedOut: boolean }>>(`${API_BASE}/auth/logout`);
+  const res = await http.post<ApiResponse<{ loggedOut: boolean }>>(`${API_BASE}/auth/logout`);
+  if (!(await unwrap(res))?.loggedOut) throw new ApiError('未收到退出确认');
 }
 
 /** 修改密码（首次登录强制改密）。 */
 export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
-  await http.post<ApiResponse<{ changed: boolean }>>(`${API_BASE}/auth/password/change`, {
+  const res = await http.post<ApiResponse<{ changed: boolean }>>(`${API_BASE}/auth/password/change`, {
     currentPassword,
     newPassword,
   });
+  if (!(await unwrap(res))?.changed) throw new ApiError('未收到密码修改确认');
 }
 
 /* ===================== 经营大盘（GET /api/v1/dashboard/summary） ===================== */
@@ -171,17 +185,44 @@ export async function fetchDashboardSummary(): Promise<DashboardSummary> {
 /* ===================== 知识库文档管理（/ai/v1/knowledge/docs） ===================== */
 
 /** 列出本租户 ∪ global 的知识文档（ai-service 聚合元信息）。 */
+function revisionBody({ tenantId, title, version, contentSha256 }: KnowledgeRevision) {
+  return { tenantId, title, version, contentSha256 };
+}
+
+export async function previewKnowledgeDoc(revision: KnowledgeRevision): Promise<KnowledgePreview> {
+  const res = await http.post<ApiResponse<KnowledgePreview>>(
+    `${AI_BASE}/knowledge/docs/preview`, revisionBody(revision),
+  );
+  return unwrap(res);
+}
+
+export async function reviewKnowledgeDoc(revision: KnowledgeRevision, status: 'APPROVED' | 'REJECTED') {
+  const res = await http.post<ApiResponse<KnowledgeRevision & { reviewStatus: string; reviewedAt: string }>>(
+    `${AI_BASE}/knowledge/docs/review`, { ...revisionBody(revision), status },
+  );
+  const result = await unwrap(res);
+  if (result.reviewStatus !== status || result.title !== revision.title || result.tenantId !== revision.tenantId
+    || result.version !== revision.version || result.contentSha256 !== revision.contentSha256 || !result.reviewedAt) {
+    throw new ApiError('审核回执与当前文档不一致，请刷新后核对');
+  }
+  return result;
+}
+
 export async function fetchKnowledgeDocs(): Promise<KnowledgeDocMeta[]> {
   const res = await http.get<ApiResponse<KnowledgeDocMeta[]>>(`${AI_BASE}/knowledge/docs`);
   return unwrap(res);
 }
 
 /** 上传 .txt/.md 文档：服务端切片 + 向量化 + 入库（Embedding 未配置密钥时自动 Mock）。 */
-export async function uploadKnowledgeDoc(file: File): Promise<KnowledgeUploadResult> {
+export async function uploadKnowledgeDoc(file: File, period?: { from: string; until: string }): Promise<KnowledgeUploadResult> {
   const form = new FormData();
   form.append('file', file);
   form.append('tenant_id', getTenant().id);
-  form.append('category', 'GENERAL');
+  form.append('category', period ? 'POLICY' : 'GENERAL');
+  if (period) {
+    form.append('valid_from', period.from);
+    form.append('valid_until', period.until);
+  }
   const res = await http.post<ApiResponse<KnowledgeUploadResult>>(
     `${AI_BASE}/knowledge/docs/upload`,
     form,
@@ -190,16 +231,18 @@ export async function uploadKnowledgeDoc(file: File): Promise<KnowledgeUploadRes
   return unwrap(res);
 }
 
-/** 删除指定租户下的知识文档（幂等）。 */
-export async function deleteKnowledgeDoc(
-  tenantId: string,
-  title: string,
-): Promise<KnowledgeDeleteResult> {
+/** 仅删除已确认的同一版材料。 */
+export async function deleteKnowledgeDoc(revision: KnowledgeRevision): Promise<KnowledgeDeleteResult> {
   const res = await http.post<ApiResponse<KnowledgeDeleteResult>>(
-    `${AI_BASE}/knowledge/docs/delete`,
-    { tenantId, title },
+    AI_BASE + '/knowledge/docs/delete', revisionBody(revision),
   );
-  return unwrap(res);
+  const receipt = await unwrap(res);
+  if (receipt.tenantId !== revision.tenantId || receipt.title !== revision.title ||
+      receipt.version !== revision.version || receipt.contentSha256 !== revision.contentSha256 ||
+      !Number.isInteger(receipt.deleted) || receipt.deleted < 0) {
+    throw new Error('删除回执与材料不符，请重新核对');
+  }
+  return receipt;
 }
 
 /* ===================== 商品管理（GET/POST/PUT/PATCH /api/v1/products） ===================== */
@@ -233,6 +276,11 @@ export async function listOrders(params: OrderListParams = {}): Promise<PageResu
 }
 
 /** 订单一键出库：履约状态 READY → SHIPPED（非就绪/跨租户由后端抛契约码） */
+export async function startPicking(orderNo: string): Promise<OrderSummary> {
+  const res = await http.post<ApiResponse<OrderSummary>>(`${API_BASE}/orders/${encodeURIComponent(orderNo)}/start-picking`);
+  return unwrap(res);
+}
+
 export async function shipOrder(orderNo: string): Promise<OrderSummary> {
   const res = await http.post<ApiResponse<OrderSummary>>(`${API_BASE}/orders/${encodeURIComponent(orderNo)}/ship`);
   return unwrap(res);
@@ -265,51 +313,27 @@ export interface StreamCallbacks {
   signal?: AbortSignal;
 }
 
-/** SSE 能力适配：后端开通 /qa/ask/stream 后仅需打开环境变量；当前默认安全回退 JSON。 */
+/** 沿用回调接口，只显示服务端完成校验的答复。 */
 export async function askAgriStreaming(payload: AgriQARequest, callbacks: StreamCallbacks): Promise<AgriQAResponse> {
-  if (!AI_STREAMING_ENABLED) {
-    const data = await askAgri(payload);
-    callbacks.onToken(data.answer);
-    callbacks.onCitations?.(data.citations);
-    return data;
-  }
-  const token = getAccessToken();
-  const response = await fetch(`${AI_BASE}/qa/ask/stream`, {
-    method: 'POST', signal: callbacks.signal, credentials: 'include',
-    headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': getTenant().id, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok || !response.body) throw new ApiError('流式问答连接失败', `HTTP_${response.status}`, response.status);
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = ''; let answer = ''; let citations: AgriQAResponse['citations'] = [];
-  let reading = true;
-  while (reading) {
-    const { done, value } = await reader.read();
-    if (done) { reading = false; continue; }
-    buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split('\n\n'); buffer = events.pop() ?? '';
-    for (const event of events) {
-      const raw = event.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('\n');
-      if (!raw || raw === '[DONE]') continue;
-      const parsed = JSON.parse(raw) as { token?: string; citations?: AgriQAResponse['citations']; message?: string };
-      if (parsed.message) throw new ApiError(parsed.message, 'STREAM_ERROR');
-      if (parsed.token) { answer += parsed.token; callbacks.onToken(parsed.token); }
-      if (parsed.citations) { citations = parsed.citations; callbacks.onCitations?.(citations); }
-    }
-  }
-  return { answer, citations };
+  // The service currently exposes a validated JSON response only.
+  if (callbacks.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const data = await askAgri(payload);
+  if (callbacks.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  callbacks.onToken(data.answer);
+  callbacks.onCitations?.(data.citations);
+  return data;
 }
 
 /* ===================== 特产营销生成（POST /ai/v1/marketing/generate） ===================== */
 
 export async function generateMarketing(
   payload: MarketingGenerateRequest,
+  intent: string,
 ): Promise<MarketingGenerateResponse> {
   const res = await http.post<ApiResponse<MarketingGenerateResponse>>(
     `${AI_BASE}/marketing/generate`,
     payload,
-    { timeout: AI_MARKETING_TIMEOUT },
+    { timeout: AI_MARKETING_TIMEOUT, headers: { 'X-Idempotency-Key': intent } },
   );
   return unwrap(res);
 }
@@ -407,15 +431,19 @@ export async function listMarketingTasks(
   return unwrap(res);
 }
 
-/** 审批/发布动作：approve / reject / publish（严格服务端状态机）。 */
+export async function marketingTaskDetail(taskId: number): Promise<MarketingTaskDetail> {
+  const res = await http.get<ApiResponse<MarketingTaskDetail>>(AI_BASE + '/marketing/tasks/' + taskId);
+  return unwrap(res);
+}
 export async function marketingTaskAction(
   taskId: number,
   action: 'approve' | 'reject' | 'publish',
+  contentSha256: string,
   comment = '',
 ): Promise<MarketingTaskItem> {
   const res = await http.post<ApiResponse<MarketingTaskItem>>(
     `${AI_BASE}/marketing/tasks/${taskId}/${action}`,
-    { comment },
+    { contentSha256, comment },
   );
   return unwrap(res);
 }

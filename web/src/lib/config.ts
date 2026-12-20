@@ -20,18 +20,7 @@ export const GATEWAY_BASE = process.env.NEXT_PUBLIC_GATEWAY_BASE ?? '';
 export const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? '/b';
 
 /** 角色 → 登录后落地页（政府/商家/村委/平台分区，服务端仍需强校验） */
-export const ROLE_HOME: Record<string, string> = {
-  PLATFORM_ADMIN: '/platform',
-  GOVERNMENT: '/gov',
-  VILLAGE: '/dashboard',
-  COOPERATIVE: '/merchant',
-  CONSUMER: '/dashboard',
-};
-
-export const resolveRoleHome = (role: string | undefined | null): string => {
-  if (!role) return '/login';
-  return ROLE_HOME[role] ?? '/dashboard';
-};
+export { resolveRoleHome } from './access';
 
 /**
  * 是否展示“事件流水”演示卡片。

@@ -25,11 +25,13 @@ export interface Product {
   stock: number;
   status: string;
   tenantId: string;
-  description: string;
-  imageUrl: string;
+  description?: string | null;
+  imageUrl?: string | null;
+  version: number;
 }
 
 export interface ProductUpsertRequest {
+  version?: number;
   skuCode: string;
   spuName: string;
   price: number;
@@ -71,7 +73,22 @@ export interface DashboardSummary {
 
 /* ===================== 知识库文档管理（/ai/v1/knowledge/docs） ===================== */
 
-export interface KnowledgeDocMeta {
+export type ReviewStatus = 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED';
+export interface KnowledgeRevision {
+  title: string;
+  tenantId: string;
+  version: number;
+  contentSha256: string;
+}
+export interface KnowledgePreview extends KnowledgeRevision {
+  category: string;
+  validFrom: string | null;
+  validUntil: string | null;
+  chunks: Array<{ page: number | null; text: string }>;
+}
+
+export interface KnowledgeDocMeta extends KnowledgeRevision {
+  reviewStatus: ReviewStatus;
   id: number;
   title: string;
   tenantId: string;
@@ -82,7 +99,8 @@ export interface KnowledgeDocMeta {
   createdAt: string;
 }
 
-export interface KnowledgeUploadResult {
+export interface KnowledgeUploadResult extends KnowledgeRevision {
+  reviewStatus: ReviewStatus;
   title: string;
   tenantId: string;
   category: string;
@@ -90,7 +108,7 @@ export interface KnowledgeUploadResult {
   embeddingMode: string;
 }
 
-export interface KnowledgeDeleteResult {
+export interface KnowledgeDeleteResult extends KnowledgeRevision {
   deleted: number;
 }
 
@@ -105,6 +123,11 @@ export interface AgriQARequest {
 }
 
 export interface Citation {
+  contentSha256: string;
+  validFrom?: string | null;
+  validUntil?: string | null;
+  tenantId: string;
+  version: number;
   docTitle: string;
   pageNumber?: number | null;
   chunkText: string;
@@ -112,6 +135,7 @@ export interface Citation {
 }
 
 export interface AgriQAResponse {
+  mode: 'generated' | 'evidence_only' | 'refused';
   answer: string;
   disclaimer?: string | null;
   citations: Citation[];
@@ -148,6 +172,10 @@ export interface ComplianceReport {
 }
 
 export interface MarketingGenerateResponse {
+  taskId: number | null;
+  mode: 'model' | 'mixed' | 'template' | 'legacy';
+  templateStages: string[];
+  replayed: boolean;
   thought_chain: AgentThoughtNode[];
   copies: MarketingCopyItem[];
   compliance: ComplianceReport;
@@ -164,9 +192,10 @@ export interface AuthLoginRequest {
 export interface UserInfo {
   userId: number;
   username: string;
-  displayName: string;
+  displayName: string | null;
   tenantId: string;
   role: string;
+  mustChangePassword: boolean;
 }
 
 export interface AuthLoginResponse {
@@ -174,7 +203,7 @@ export interface AuthLoginResponse {
   tokenType: string;
   expiresIn: number;
   /** 是否要求首次登录改密（演示账号/管理员重置后为 true） */
-  mustChangePassword?: boolean;
+  mustChangePassword: boolean;
   user: UserInfo;
 }
 
@@ -205,6 +234,8 @@ export interface OrderSummary {
   totalAmount: number;
   status: OrderStatus;
   fulfillmentStatus: FulfillmentStatus;
+  paymentRecorded: boolean;
+  shippedAt?: string | null;
   recipientName: string;
   createdAt: string;
 }
@@ -260,7 +291,6 @@ export interface EventItem {
   summary: string;
   status: string;
   createdAt: string | null;
-  payload: string;
 }
 
 
@@ -281,6 +311,16 @@ export interface MarketingTaskItem {
   reviewedAt: string;
   reviewComment: string;
   publishedAt: string;
+  publishedBy: string;
+  publicationNote: string;
+}
+
+export interface MarketingTaskDetail {
+  task: MarketingTaskItem;
+  request: MarketingGenerateRequest;
+  draft: MarketingGenerateResponse;
+  contentSha256: string;
+  approvalMatches: boolean;
 }
 
 export interface MarketingTaskPage {

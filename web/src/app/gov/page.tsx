@@ -18,7 +18,7 @@ function fmtTime(ts: number): string {
 
 export default function GovDashboardPage() {
   const query = useQuery({ queryKey: ['gov-summary'], queryFn: fetchGovSummary });
-  const data = query.data;
+  const data = query.isError ? undefined : query.data;
 
   return (
     <div className="space-y-4">
@@ -57,9 +57,9 @@ export default function GovDashboardPage() {
         <>
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <Metric label="累计订单量" value={data.totals.totalOrders.toLocaleString('zh-CN')} />
-            <Metric label="累计交易额（元）" value={Number(data.totals.totalSales).toLocaleString('zh-CN')} />
+            <Metric label="累计订单金额（含待支付，元）" value={Number(data.totals.totalSales).toLocaleString('zh-CN')} />
             <Metric label="今日订单量" value={data.totals.todayOrders.toLocaleString('zh-CN')} />
-            <Metric label="今日交易额（元）" value={Number(data.totals.todaySales).toLocaleString('zh-CN')} />
+            <Metric label="今日订单金额（含待支付，元）" value={Number(data.totals.todaySales).toLocaleString('zh-CN')} />
             <Metric label="待支付锁定" value={data.totals.pendingPayOrders.toLocaleString('zh-CN')} />
             <Metric label="待出库订单" value={data.totals.readyShipOrders.toLocaleString('zh-CN')} />
             <Metric label="授权租户数" value={String(data.scope.tenantCount)} />
@@ -81,7 +81,7 @@ export default function GovDashboardPage() {
                     <th className="px-4 py-2.5">租户</th>
                     <th className="px-4 py-2.5">属地</th>
                     <th className="px-4 py-2.5">累计订单</th>
-                    <th className="px-4 py-2.5">累计交易额</th>
+                    <th className="px-4 py-2.5">累计订单金额（含待支付）</th>
                     <th className="px-4 py-2.5">今日订单</th>
                   </tr>
                 </thead>

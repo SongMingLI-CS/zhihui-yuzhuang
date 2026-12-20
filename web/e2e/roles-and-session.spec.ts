@@ -17,6 +17,7 @@ const userOf = (role: Role) => ({
   displayName: `E2E ${role}`,
   tenantId: role === 'PLATFORM_ADMIN' ? 'tenant_platform_000' : 'tenant_yuzhuang_001',
   role,
+  mustChangePassword: false,
 });
 
 async function mockCommon(page: Page, role: Role | null) {
@@ -76,13 +77,13 @@ test('合作社登录后进入商家工作台，且不显示治理大盘入口',
 
   await page.goto('/b/login');
   await page.getByLabel('用户名').fill('coop001');
-  await page.getByLabel('密码').fill('coop123');
+  await page.getByLabel('密码').fill('synthetic-coop');
   await page.getByRole('button', { name: '登录' }).click();
 
   await expect(page).toHaveURL(/\/b\/merchant$/);
   // 下架商品仍可见（修复“下架即消失”）
   await expect(page.getByText('已下架商品')).toBeVisible();
-  await expect(page.getByText('已下架', { exact: false })).toBeVisible();
+  await expect(page.getByText('已下架', { exact: true })).toBeVisible();
   // 合作社菜单不包含治理大盘
   await expect(page.getByRole('link', { name: /产业治理大盘/ })).toHaveCount(0);
 });
@@ -104,7 +105,7 @@ test('政府登录后进入 /b/gov 只读大屏（无商品/订单写操作入�
 
   await page.goto('/b/login');
   await page.getByLabel('用户名').fill('gov001');
-  await page.getByLabel('密码').fill('gov12345');
+  await page.getByLabel('密码').fill('synthetic-gov');
   await page.getByRole('button', { name: '登录' }).click();
 
   await expect(page).toHaveURL(/\/b\/gov$/);
@@ -120,4 +121,35 @@ test('过期会话：/auth/me 返回 401 时回到登录页', async ({ page }) =
   await mockCommon(page, null);
   await page.goto('/b/products');
   await expect(page).toHaveURL(/\/b\/login$/);
+});
+
+test('政府身份访问订单深链接时回到只读首页，禁止发起订单请求', async ({ page }) => {
+  await mockCommon(page, 'GOVERNMENT');
+  let orders = 0;
+  await page.route('**/api/v1/orders**', route => {
+    orders += 1;
+    return route.abort();
+  });
+  await page.route('**/api/v1/gov/summary**', route => route.fulfill({
+    json: ok({ snapshotAt: Date.now(), scope: { all: false, tenantCount: 0, description: '合成范围' },
+      metrics: { salesAmount: '汇总', orderCount: '笔数', cancelledOrders: '取消数', version: 'fixture' },
+      totals: { totalOrders: 0, totalSales: 0, todayOrders: 0, todaySales: 0, pendingPayOrders: 0, readyShipOrders: 0 }, breakdown: [] }),
+  }));
+  await page.goto('/b/orders');
+  await expect(page).toHaveURL(/\/b\/gov$/);
+  await expect(page.getByRole('heading', { name: '区域产业治理（只读）' })).toBeVisible();
+  const menu = page.getByRole('button', { name: '打开主导航' });
+  if (await menu.isVisible()) await menu.click();
+  await expect(page.getByRole('link', { name: '区域治理' })).toBeVisible();
+  await expect(page.getByRole('link', { name: /订单|商品管理|平台管理/ })).toHaveCount(0);
+  expect(orders).toBe(0);
+});
+
+test('首次改密不能通过直接访问工作台绕过', async ({ page }) => {
+  await mockCommon(page, 'VILLAGE');
+  await page.route('**/api/v1/auth/me*', route =>
+    route.fulfill({ json: ok({ ...userOf('VILLAGE'), mustChangePassword: true }) }));
+  await page.goto('/b/agents');
+  await expect(page).toHaveURL(/\/b\/change-password$/);
+  await expect(page.getByRole('button', { name: /开始生成/ })).toHaveCount(0);
 });

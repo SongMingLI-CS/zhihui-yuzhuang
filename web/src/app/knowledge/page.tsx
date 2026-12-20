@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   BookOpenCheck,
   Bot,
@@ -20,16 +20,20 @@ import { PageHeader } from '@/components/ui/PageHeader';
 import { EmptyBlock } from '@/components/ui/StateView';
 import { useToast } from '@/components/ui/Toast';
 import { QaDrawer } from '@/components/knowledge/QaDrawer';
-import { AGRI_QUICK_QUESTIONS, type DocStatus, type KnowledgeDoc } from '@/lib/demo';
-import { fetchKnowledgeDocs, toApiError, uploadKnowledgeDoc } from '@/lib/http';
-import type { KnowledgeDocMeta } from '@/lib/types';
+import { getCurrentUser, subscribeAuth } from '@/lib/auth';
+import { fetchKnowledgeDocs, previewKnowledgeDoc, reviewKnowledgeDoc, toApiError, uploadKnowledgeDoc } from '@/lib/http';
+import type { KnowledgeDocMeta, KnowledgePreview, ReviewStatus } from '@/lib/types';
 import { formatInt } from '@/lib/format';
 
-const STATUS_META: Record<DocStatus, { label: string; tone: 'green' | 'amber' | 'red' }> = {
-  READY: { label: '已就绪', tone: 'green' },
-  PROCESSING: { label: '切片中', tone: 'amber' },
-  FAILED: { label: '失败', tone: 'red' },
+const STATUS_META: Record<ReviewStatus, { label: string; tone: 'green' | 'amber' | 'red' }> = {
+  APPROVED: { label: '已批准', tone: 'green' },
+  PENDING_REVIEW: { label: '待审核', tone: 'amber' },
+  REJECTED: { label: '不公开', tone: 'red' },
 };
+function reviewState(doc: KnowledgeDocMeta) {
+  return doc.version > 0 && /^[a-f0-9]{64}$/.test(doc.contentSha256) && STATUS_META[doc.reviewStatus]
+    ? STATUS_META[doc.reviewStatus] : { label: '需重新登记', tone: 'amber' as const };
+}
 
 /** 租户显示名：global → 全局知识库；其余回退租户 ID。 */
 function tenantLabel(tenantId: string): string {
@@ -41,18 +45,8 @@ function fmtCreated(iso: string): string {
   return iso ? iso.replace('T', ' ').slice(0, 16) : '';
 }
 
-/** 将 ai-service 元信息映射为表格视图行（status 固定 READY，同步入库成功即就绪）。 */
-function toViewDoc(meta: KnowledgeDocMeta): KnowledgeDoc {
-  return {
-    id: meta.id,
-    title: meta.title,
-    tenantId: meta.tenantId,
-    tenantName: tenantLabel(meta.tenantId),
-    source: meta.source,
-    chunks: meta.chunks,
-    status: 'READY',
-    createdAt: fmtCreated(meta.createdAt),
-  };
+function toViewDoc(meta: KnowledgeDocMeta) {
+  return { ...meta, tenantName: tenantLabel(meta.tenantId), createdAt: fmtCreated(meta.createdAt) };
 }
 
 export default function KnowledgePage() {
@@ -65,38 +59,81 @@ export default function KnowledgePage() {
   // 真实知识库元数据（ai-service /knowledge/docs），null=首次加载中
   const [realDocs, setRealDocs] = useState<KnowledgeDocMeta[] | null>(null);
   const [listState, setListState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [policy, setPolicy] = useState(false);
+  const [from, setFrom] = useState('');
+  const [until, setUntil] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [user, setUser] = useState(getCurrentUser);
+  const [preview, setPreview] = useState<(KnowledgePreview & { reviewStatus: ReviewStatus }) | null>(null);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [checked, setChecked] = useState(false);
+  const audience = useRef(0);
+  const listing = useRef(0);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const canReview = user?.role === 'VILLAGE' || user?.role === 'PLATFORM_ADMIN';
+  const canUpload = canReview || (user?.role === 'COOPERATIVE' && user.tenantId !== 'global');
 
-  async function refreshDocs() {
+  const refreshDocs = useCallback(async () => {
+    const seq = ++listing.current;
+    setListState('loading');
     try {
       const list = await fetchKnowledgeDocs();
+      if (seq !== listing.current) return;
       setRealDocs(list);
       setListState('ready');
     } catch (err) {
+      if (seq !== listing.current) return;
       setListState('error');
       setRealDocs([]);
       notify('error', '知识库列表加载失败', toApiError(err).message);
     }
-  }
+  }, [notify]);
+  useEffect(() => {
+    const stop = subscribeAuth((next) => {
+      ++audience.current;
+      ++listing.current;
+      setReviewBusy(false);
+      setChecked(false);
+      setUploading(false);
+      setPolicy(false);
+      setFrom('');
+      setUntil('');
+      setUser(next);
+      setPreview(null);
+      setRealDocs(null);
+      if (next) void refreshDocs();
+    });
+    return () => { ++audience.current; ++listing.current; stop(); };
+  }, [refreshDocs]);
+
+  useEffect(() => {
+    if (preview && !dialog.current?.open) dialog.current?.showModal();
+  }, [preview]);
 
   useEffect(() => {
     void refreshDocs();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshDocs]);
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || !canUpload || uploading || reviewBusy) return;
+    if (policy && (!from || !until || until < from)) {
+      notify('error', '无法提交', '政策资料需要完整有效的起止日期。');
+      return;
+    }
+    const owner = audience.current;
     setUploading(true);
     try {
-      const result = await uploadKnowledgeDoc(file);
-      notify('success', '入库成功', `《${result.title}》已切片 ${result.chunks} 片（${result.embeddingMode} 向量）`);
+      const result = await uploadKnowledgeDoc(file, policy ? { from, until } : undefined);
+      if (owner !== audience.current) return;
+      notify('success', '等待审核', `《${result.title}》第 ${result.version} 版，共 ${result.chunks} 片。批准后才可参与问答。`);
       await refreshDocs();
     } catch (err) {
+      if (owner !== audience.current) return;
       notify('error', '入库失败', toApiError(err).message);
     } finally {
-      setUploading(false);
+      if (owner === audience.current) setUploading(false);
     }
   }
 
@@ -117,9 +154,57 @@ export default function KnowledgePage() {
     );
   }, [realDocs, query]);
 
-  const openVerify = (item: KnowledgeDoc) => {
-    setInitialQuestion(AGRI_QUICK_QUESTIONS[Math.max(0, (item.id - 1) % AGRI_QUICK_QUESTIONS.length)]);
-    setDrawerOpen(true);
+  const inspect = async (doc: KnowledgeDocMeta) => {
+    if (!canReview || reviewBusy || uploading) return;
+    const owner = audience.current;
+    setReviewBusy(true);
+    setChecked(false);
+    try {
+      const data = await previewKnowledgeDoc(doc);
+      if (owner !== audience.current) return;
+      if (data.title !== doc.title || data.tenantId !== doc.tenantId || data.version !== doc.version ||
+          data.contentSha256 !== doc.contentSha256 || !data.chunks?.length || data.chunks.length !== doc.chunks) {
+        throw new Error('版本或切片已变化，请刷新列表');
+      }
+      setPreview({ ...data, reviewStatus: doc.reviewStatus });
+    } catch (err) {
+      if (owner !== audience.current) return;
+      notify('error', '无法核对文档', toApiError(err).message);
+      await refreshDocs();
+    } finally {
+      if (owner === audience.current) setReviewBusy(false);
+    }
+  };
+
+  const decide = async (status: 'APPROVED' | 'REJECTED') => {
+    if (!canReview || !preview || !checked || reviewBusy) return;
+    const owner = audience.current;
+    setReviewBusy(true);
+    try {
+      await reviewKnowledgeDoc(preview, status);
+      if (owner !== audience.current) return;
+      notify('success', status === 'APPROVED' ? '已批准此版本' : '此版本已停止参与问答', preview.title);
+    } catch (err) {
+      if (owner === audience.current) notify('error', '请重新核对当前版本', toApiError(err).message);
+    } finally {
+      if (owner === audience.current) {
+        setPreview(null);
+        setChecked(false);
+        await refreshDocs();
+        if (owner === audience.current) setReviewBusy(false);
+      }
+    }
+  };
+
+  const actionFor = (doc: KnowledgeDocMeta) => {
+    const available = doc.reviewStatus !== 'REJECTED' && doc.version > 0 && /^[a-f0-9]{64}$/.test(doc.contentSha256);
+    if (canReview && available && (doc.tenantId === 'global' || doc.tenantId === user?.tenantId)) {
+      return <button type="button" disabled={reviewBusy || uploading} onClick={() => void inspect(doc)}
+        className="rounded-lg bg-brand-50 px-2 py-1 text-xs font-semibold text-brand-700">
+        {doc.reviewStatus === 'APPROVED' ? '查看或撤回' : '核对并审核'}
+      </button>;
+    }
+    return <span className="text-xs text-slate-500">{doc.reviewStatus === 'APPROVED' ? '已批准' : '未公开'}</span>;
   };
 
   const openEmpty = () => {
@@ -132,7 +217,7 @@ export default function KnowledgePage() {
       <PageHeader
         eyebrow="KNOWLEDGE & RAG"
         title="农技知识库"
-        description="统一管理农技与惠农政策资料，通过可溯源检索验证每条 AI 回答。"
+        description="核对入库切片与版本，审核通过后可用于农技问答。"
         actions={
           <Badge tone={listState === 'error' ? 'red' : listState === 'ready' ? 'green' : 'amber'}>
             <Info size={12} />
@@ -150,7 +235,7 @@ export default function KnowledgePage() {
             </span>
             <div>
               <p className="num text-xl font-bold text-slate-800">{realDocs?.length ?? 0} 篇</p>
-              <p className="text-xs text-slate-400">已接入知识文献</p>
+              <p className="text-xs text-slate-400">已登记及历史文献</p>
             </div>
           </div>
         </Card>
@@ -172,13 +257,57 @@ export default function KnowledgePage() {
             </span>
             <div>
               <p className="text-xl font-bold text-slate-800">RAG 沙盒</p>
-              <p className="text-xs text-slate-400">点击右侧按钮发起真实检索</p>
+              <p className="text-xs text-slate-400">仅使用已审核版本</p>
             </div>
           </div>
         </Card>
       </div>
 
-      {/* 文献表格 */}
+      {preview && canReview && (
+        <dialog ref={dialog} onClose={() => setPreview(null)} aria-labelledby="review-title"
+          className="max-h-[88vh] w-[94vw] max-w-2xl rounded-2xl bg-white p-5 text-slate-800 shadow-lg backdrop:bg-slate-950/40">
+          <h2 id="review-title" className="break-words text-lg font-bold">{preview.title} · 第 {preview.version} 版</h2>
+          <p className="my-1 text-xs text-slate-500">{tenantLabel(preview.tenantId)} · {preview.chunks.length} 个切片</p>
+          <p className="my-1 text-sm">类别 {preview.category} · {preview.validFrom && preview.validUntil
+            ? <>有效期 {preview.validFrom} 至 {preview.validUntil}（北京时间）</>
+            : '未登记有效期。政策资料请驳回补齐。'}</p>
+          <p className="break-all font-mono text-[11px] text-slate-500">SHA-256 {preview.contentSha256}</p>
+          <div className="my-3 max-h-[44vh] overflow-auto rounded-xl border p-3">
+            {preview.chunks.map((part, n) => (
+              <section key={n} className="mb-4">
+                <h3 className="text-xs text-slate-500">切片 {n + 1}{part.page != null ? ` · 第 ${part.page} 页` : ''}</h3>
+                <p className="whitespace-pre-wrap break-words text-sm leading-6">{part.text}</p>
+              </section>
+            ))}
+          </div>
+          <label className="flex gap-2 text-sm">
+            <input type="checkbox" checked={checked} onChange={(event) => setChecked(event.target.checked)} />
+            我已核对以上版本、内容和适用范围
+          </label>
+          <div className="mt-4 flex flex-wrap justify-end gap-3 text-sm">
+            <button type="button" onClick={() => setPreview(null)} disabled={reviewBusy}>关闭</button>
+            <button type="button" className="rounded-lg border border-red-200 p-2 text-red-700"
+              disabled={reviewBusy || !checked} onClick={() => void decide('REJECTED')}>
+              {preview.reviewStatus === 'APPROVED' ? '撤回此版本' : '驳回'}
+            </button>
+            {preview.reviewStatus === 'PENDING_REVIEW' && (
+              <button type="button" className="rounded-lg bg-brand-700 p-2 text-white disabled:opacity-40"
+                disabled={reviewBusy || !checked} onClick={() => void decide('APPROVED')}>批准此版本</button>
+            )}
+          </div>
+        </dialog>
+      )}
+      {canUpload && (
+        <fieldset disabled={uploading || reviewBusy} className="flex flex-wrap items-center gap-3 rounded-xl border bg-white p-3 text-sm">
+          <legend className="px-1 font-semibold">下一份上传资料</legend>
+          <label><input type="checkbox" checked={policy} onChange={(e) => setPolicy(e.target.checked)} /> 政策文件</label>
+          {policy ? <>
+            <label>生效日 <input type="date" className="control" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
+            <label>截止日 <input type="date" className="control" min={from} value={until} onChange={(e) => setUntil(e.target.value)} /></label>
+            <span className="text-xs text-slate-500">按北京时间计算，含起止日。请对照原件。</span>
+          </> : <span className="text-xs text-slate-500">普通资料。政策文件请先勾选并核对有效期。</span>}
+        </fieldset>
+      )}
       <Card
         title="已切片文献"
         icon={<BookOpenCheck size={16} />}
@@ -216,7 +345,7 @@ export default function KnowledgePage() {
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
-              disabled={uploading}
+              disabled={uploading || reviewBusy || !canUpload}
               className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-brand-700 px-3 text-xs font-semibold text-white shadow-sm transition hover:bg-brand-800 disabled:opacity-60"
             >
               {uploading ? <Loader2 size={14} className="animate-spin" /> : <UploadCloud size={14} />}
@@ -225,7 +354,7 @@ export default function KnowledgePage() {
             <input
               ref={fileRef}
               type="file"
-              accept=".txt,.md,.markdown"
+              accept=".txt,.md,.markdown,.pdf"
               className="hidden"
               onChange={handleFileChange}
             />
@@ -247,7 +376,7 @@ export default function KnowledgePage() {
             </thead>
             <tbody>
               {docs.map((d) => {
-                const st = STATUS_META[d.status];
+                const st = reviewState(d);
                 return (
                   <tr
                     key={d.id}
@@ -276,21 +405,14 @@ export default function KnowledgePage() {
                     </td>
                     <td className="px-4 py-3.5 text-center">
                       <Badge tone={st.tone} dot>
-                        {st.label}
+                      {st.label} · v{d.version}
                       </Badge>
                     </td>
                     <td className="px-4 py-3.5">
                       <span className="num text-xs text-slate-400">{d.createdAt}</span>
                     </td>
                     <td className="px-5 py-3.5 text-right">
-                      <button
-                        type="button"
-                        onClick={() => openVerify(d)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-brand-200 px-2.5 py-1 text-xs font-medium text-brand-700 transition hover:bg-brand-700 hover:text-white"
-                      >
-                        <Bot size={12} />
-                        检索验证
-                      </button>
+                    {actionFor(d)}
                     </td>
                   </tr>
                 );
@@ -307,7 +429,7 @@ export default function KnowledgePage() {
         </div>
         <div className="divide-y divide-slate-100 md:hidden">
           {docs.map((d) => {
-            const st = STATUS_META[d.status];
+            const st = reviewState(d);
             return (
               <article key={d.id} className="p-4">
                 <div className="flex items-start gap-3">
@@ -315,15 +437,13 @@ export default function KnowledgePage() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-start justify-between gap-2">
                       <h4 className="text-sm font-semibold leading-5 text-slate-800">{d.title}</h4>
-                      <Badge tone={st.tone} dot>{st.label}</Badge>
+                      <Badge tone={st.tone} dot>{st.label} · v{d.version}</Badge>
                     </div>
                     <p className="mt-1 text-xs leading-5 text-slate-500">{d.tenantName}</p>
                     <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
                       <span>{d.chunks} 个切片</span><span>{d.createdAt}</span>
                     </div>
-                    <button type="button" onClick={() => openVerify(d)} className="mt-3 inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-brand-200 bg-brand-50 px-3 text-xs font-semibold text-brand-700">
-                      <Bot size={13} />检索验证
-                    </button>
+                    {actionFor(d)}
                   </div>
                 </div>
               </article>

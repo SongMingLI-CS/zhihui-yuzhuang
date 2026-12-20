@@ -34,7 +34,14 @@ export default function ProductsPage() {
   const updateMutation = useMutation({
     mutationFn: ({ id, payload }: { id: number; payload: ProductUpsertRequest }) => updateProduct(id, payload),
     onSuccess: () => { invalidate(); notify('success', '保存成功', '商品信息已更新。'); },
-    onError: (e) => notify('error', '保存失败', toApiError(e).message),
+    onError: (e) => {
+      const failure = toApiError(e);
+      if (failure.code === 'B2007') {
+        setEditing(null);
+        void invalidate();
+      }
+      notify('error', '保存失败', failure.message);
+    },
   });
 
   const statusMutation = useMutation({
@@ -167,6 +174,7 @@ function ProductFormDialog({
       price: Number(price),
       stock: Number(stock),
       status: initial?.status ?? 'ON_SALE',
+      version: initial?.version,
     });
   }
 

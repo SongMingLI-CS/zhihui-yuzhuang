@@ -1,14 +1,11 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
-  BadgeCheck,
   Bot,
   Check,
-  Info,
   Loader2,
-  RefreshCw,
-  Send,
   ShieldCheck,
   Sparkles,
   Wand2,
@@ -25,15 +22,13 @@ import { MarketingTaskLedger } from '@/components/agents/MarketingTaskLedger';
 import { PRODUCT_PRESETS } from '@/lib/demo';
 import { generateMarketing, toApiError } from '@/lib/http';
 import { CHANNEL_LABELS } from '@/lib/tenant';
-import { newDemoRequestId } from '@/lib/format';
+import { generationFor, sourceLabel, type Generation } from '@/lib/marketing';
 import type {
-  AgentThoughtNode,
+  MarketingGenerateRequest,
   MarketingChannel,
   MarketingGenerateResponse,
 } from '@/lib/types';
 
-/** ai-service 固定编排链路（与 marketing_service.py 对齐，用于运行期骨架展示） */
-const CHAIN_AGENT_NAMES = ['TrendAgent', 'CopywriterAgent', 'ComplianceAgent'];
 const ALL_CHANNELS: MarketingChannel[] = ['MOMENTS', 'RED_BOOK', 'LIVESTREAM'];
 
 const inputCls =
@@ -52,11 +47,11 @@ export default function AgentsPage() {
   // 运行态
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [chainNodes, setChainNodes] = useState<AgentThoughtNode[]>([]);
-  const [visibleCount, setVisibleCount] = useState(0);
   const [result, setResult] = useState<MarketingGenerateResponse | null>(null);
-  const [approved, setApproved] = useState(false);
-  const [requestId, setRequestId] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<MarketingGenerateRequest | null>(null);
+  const [pending, setPending] = useState<Generation | null>(null);
+  const sending = useRef(false);
+  const cache = useQueryClient();
 
   const sellingPoints = pointsText
     .split('\n')
@@ -66,25 +61,12 @@ export default function AgentsPage() {
   const nameOk = nameLen >= 2 && nameLen <= 50;
   const pointsOk = sellingPoints.length > 0;
 
-  // 运行期间流水线推进（真实请求为一次阻塞式调用，前端按固定链路做揭示动画）
-  useEffect(() => {
-    if (!running) return;
-    setVisibleCount(0);
-    const id = window.setInterval(() => {
-      setVisibleCount((c) => Math.min(c + 1, CHAIN_AGENT_NAMES.length));
-    }, 620);
-    return () => window.clearInterval(id);
-  }, [running]);
-
-  const skeletonChain = (): AgentThoughtNode[] =>
-    CHAIN_AGENT_NAMES.map((name) => ({ agent_name: name, output_summary: '' }));
-
   const applyPreset = (p: (typeof PRODUCT_PRESETS)[number]) => {
     setProductName(p.name);
     setPointsText(p.points.join('\n'));
     setAudience(p.audience);
     setResult(null);
-    setApproved(false);
+    setSnapshot(null);
     setError(null);
   };
 
@@ -93,6 +75,7 @@ export default function AgentsPage() {
   };
 
   const generate = async () => {
+    if (sending.current) return;
     setError(null);
     if (!nameOk) {
       setError('产品名称需为 2–50 个字符');
@@ -109,43 +92,44 @@ export default function AgentsPage() {
       return;
     }
 
-    setApproved(false);
-    setResult(null);
-    setRunning(true);
-    setChainNodes(skeletonChain());
-    setVisibleCount(0);
-    const rid = newDemoRequestId('mktg');
-    setRequestId(rid);
-
+    if (sellingPoints.length > 10 || sellingPoints.some((p) => p.length > 60) || audience.trim().length > 100) {
+      setError('请填写至多 10 条卖点，每条 60 字以内。目标客群限 100 字。');
+      return;
+    }
+    let attempt: Generation;
     try {
-      const data = await generateMarketing({
+      attempt = generationFor(pending, {
         product_name: productName.trim(),
         selling_points: sellingPoints,
         target_audience: audience.trim() || null,
         channel_preferences: channels,
       });
-      setChainNodes(data.thought_chain);
-      setVisibleCount(data.thought_chain.length);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '无法生成请求标识');
+      return;
+    }
+    sending.current = true;
+    setPending(attempt);
+    setRunning(true);
+    setSnapshot(attempt.input);
+    setResult(null);
+    try {
+      const data = await generateMarketing(attempt.input, attempt.key);
       setResult(data);
-      notify('success', '营销初稿已生成', '请继续检查分渠道文案与合规报告。');
+      if (data.taskId) {
+        setPending(null);
+        void cache.invalidateQueries({ queryKey: ['marketing-tasks'] });
+        notify('success', data.replayed ? '已找回原稿' : '已保存营销初稿', '请在台账中核对任务 #' + data.taskId);
+      } else {
+        notify('info', '初稿未确认保存', '请先核对台账。此预览不能用于审批。');
+      }
     } catch (err) {
       setError(toApiError(err).message);
     } finally {
+      sending.current = false;
       setRunning(false);
     }
   };
-
-  const rejectRegenerate = () => {
-    void generate();
-  };
-
-  const approve = () => {
-    setApproved(true);
-    notify('success', '审批已通过', '文案已模拟同步至私域运营工作台。');
-  };
-
-  const displayNodes = running ? chainNodes : result ? result.thought_chain : [];
-  const displayVisible = running ? visibleCount : result ? result.thought_chain.length : 0;
   const compliance = result?.compliance ?? null;
   const hasResult = result != null;
 
@@ -175,7 +159,7 @@ export default function AgentsPage() {
             <div className="space-y-4">
               {/* 快捷示例 */}
               <div>
-                <p className="mb-1.5 text-xs font-medium text-slate-500">快捷示例</p>
+                <p className="mb-1.5 text-xs font-medium text-slate-500">填表示例 · 商品事实须核实</p>
                 <div className="flex flex-wrap gap-1.5">
                   {PRODUCT_PRESETS.map((p) => (
                     <button
@@ -298,16 +282,24 @@ export default function AgentsPage() {
                   ) : (
                     <>
                       <Sparkles size={15} />
-                      开始生成 · 分渠道初稿
+                      {pending ? '用原标识核对结果' : '开始生成 · 分渠道初稿'}
                     </>
                   )}
                 </button>
                 <p className="mt-2 text-center text-[10px] leading-4 text-slate-400">
-                  DeepSeek 在线约 10–60s，离线模板秒级返回
-                  {requestId && (
-                    <span className="num ml-1 text-slate-300">· trace {requestId}</span>
-                  )}
+                  {pending ? '本页保留原请求。请保持输入一致，离开页面后先查台账。' : '每次新生成都可能产生模型费用。请先核实商品信息。'}
                 </p>
+                {pending && !running && (
+                  <button type="button" className="mt-2 w-full text-xs text-amber-800 underline"
+                    onClick={() => {
+                      if (window.confirm('请先核对台账。下一次生成可能重复计费，确认放弃本页的原请求标识？')) {
+                        setPending(null);
+                        setError(null);
+                      }
+                    }}>
+                    已核对台账，放弃原标识
+                  </button>
+                )}
               </div>
 
               {error && (
@@ -333,11 +325,11 @@ export default function AgentsPage() {
                 <div className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-brand-50 text-brand-600">
                   <Wand2 size={26} />
                 </div>
-                <h4 className="text-[15px] font-semibold text-slate-700">从灵感初稿到合规可发布</h4>
+                <h4 className="text-[15px] font-semibold text-slate-700">从商品事实到待审初稿</h4>
                 <p className="mt-2 text-xs leading-6 text-slate-400">
                   TrendAgent 捕捉乡土文化切入角度 → CopywriterAgent
                   按朋友圈/小红书/直播口播调性生成文案矩阵 → ComplianceAgent
-                  做广告法质检并自动脱敏，最后由运营负责人审批后同步至私域。
+                  检查本地风险词。请在台账中核对稿件、审批和登记外部发布。
                 </p>
                 <div className="mt-4 flex justify-center gap-2">
                   <Badge tone="green">热点捕捉</Badge>
@@ -349,120 +341,49 @@ export default function AgentsPage() {
             </Card>
           )}
 
-          {/* 链路（运行中骨架 / 结果） */}
-          {(running || hasResult) && (
-            <Card
-              icon={<Sparkles size={16} />}
-              title="多 Agent 协同链路"
-              subtitle="TrendAgent → CopywriterAgent → ComplianceAgent → 人工复核（先审后发）"
-              actions={
-                running ? (
-                  <Badge tone="amber" dot>
-                    生成中
-                  </Badge>
-                ) : (
-                  <Badge tone={approved ? 'green' : 'amber'} dot>
-                    {approved ? '已审批' : '待人工复核'}
-                  </Badge>
-                )
-              }
-            >
-              <AgentChain
-                nodes={displayNodes}
-                visibleCount={displayVisible}
-                running={running}
-                humanApproved={approved}
-              />
+          {running && (
+            <p role="status" className="rounded-xl border border-slate-200 p-4 text-sm text-slate-600">
+              正在等待生成结果。收到响应后将显示实际步骤和内容来源。
+            </p>
+          )}
+          {result && snapshot && (
+            <Card icon={<Sparkles size={16} />} title={snapshot.product_name + ' · 生成记录'}
+              subtitle={sourceLabel(result) + (result.replayed ? ' · 原请求重放' : '')}>
+              <p className="mb-3 text-sm text-slate-700" role="status">
+                {result.taskId
+                  ? '已保存任务 #' + result.taskId + '，当前审核状态请查看上方台账。'
+                  : '仅供预览，保存结果未确认。请先核对台账，不能从本页批准或发布。'}
+              </p>
+              <AgentChain nodes={result.thought_chain} />
             </Card>
           )}
-
-          {/* 结果：三端文案 / 合规报告 / 审批 */}
-          {hasResult && result && compliance && (
+          {result && snapshot && compliance && (
             <>
               <Card
                 icon={<ShieldCheck size={16} />}
-                title="分渠道文案 · 三端适配"
-                subtitle={`共 ${result.copies.length} 套 · 均通过 ComplianceAgent 自动脱敏`}
+                title="分渠道初稿"
+                subtitle={'共 ' + result.copies.length + ' 套 · ' + sourceLabel(result)}
               >
                 <CopyPreview copies={result.copies} riskTerms={compliance.risk_terms_detected} />
               </Card>
 
               <Card
                 icon={<ShieldCheck size={16} />}
-                title="广告法合规质检报告"
+                title="风险词检查报告"
                 subtitle={`ComplianceAgent 输出 · 评分 ${compliance.score}/100`}
               >
                 <CompliancePanel
                   compliance={compliance}
-                  sourceName={productName.trim()}
-                  sourcePoints={sellingPoints}
+                  sourceName={snapshot.product_name}
+                  sourcePoints={snapshot.selling_points}
                 />
               </Card>
 
-              {/* 人工审批 */}
-              <Card
-                icon={<Bot size={16} />}
-                title="人工复核 · 先审后发"
-                subtitle="AI 仅产出待复核初稿，发布决策权保留给运营负责人"
-              >
-                <div className="flex flex-col gap-4">
-                  {approved ? (
-                    <div className="flex items-start gap-3 rounded-xl border border-brand-200 bg-brand-50 p-4">
-                      <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-brand-600 text-white">
-                        <BadgeCheck size={18} />
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-brand-800">
-                          审批通过，已同步至私域运营工作台
-                        </p>
-                        <p className="mt-1 text-xs leading-5 text-brand-700/80">
-                          {result.copies.map((c) => CHANNEL_LABELS[c.channel]).join('、')} ·
-                          共 {result.copies.length} 套初稿已推流（模拟推送）
-                        </p>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
-                        <p className="flex items-center gap-1.5 text-xs font-semibold text-amber-700">
-                          <Info size={13} />
-                          当前状态：{result.review_status}（AI 初稿就绪，待人工审批）
-                        </p>
-                        <p className="mt-1 text-[11px] leading-5 text-amber-700/70">
-                          请审阅上方三端文案与合规报告后决定：通过则一键推送至私域发布；驳回则携带问题重新生成。
-                        </p>
-                      </div>
-
-                      {!compliance.passed && (
-                        <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-600">
-                          <Info size={13} className="shrink-0" />
-                          合规检测未通过：服务端已自动脱敏，发布前请务必确认已按整改建议完成人工改写。
-                        </div>
-                      )}
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={approve}
-                          className="inline-flex h-9 items-center gap-2 rounded-xl bg-brand-600 px-4 text-[13px] font-semibold text-white shadow-sm transition hover:bg-brand-700"
-                        >
-                          <Send size={14} />
-                          审批通过并同步至私域
-                        </button>
-                        <button
-                          type="button"
-                          onClick={rejectRegenerate}
-                          disabled={running}
-                          className="inline-flex h-9 items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-[13px] font-medium text-slate-600 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          <RefreshCw size={14} />
-                          驳回并重新生成
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </Card>
+              <p className="rounded-xl bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-800">
+                {compliance.passed
+                  ? '未命中当前词表。商品事实和渠道要求仍需人工核实，系统不会向外发送文案。'
+                  : '命中风险词，当前版本不能批准。请修改输入，重新生成后复核。'}
+              </p>
             </>
           )}
         </div>

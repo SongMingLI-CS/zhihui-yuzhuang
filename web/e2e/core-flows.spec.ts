@@ -1,72 +1,151 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page, type Route } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 
 const ok = <T,>(data: T) => ({ code: '00000', message: 'success', data, timestamp: Date.now(), requestId: 'e2e-request' });
+const tenantId = 'tenant_yuzhuang_001';
+const account = { userId: 7, username: 'fixture', displayName: '合成审核员', tenantId, role: 'VILLAGE', mustChangePassword: false };
+const doc = { id: 1, title: '合成小麦观察指南', category: 'GENERAL', source: 'sample.txt', tenantId, chunks: 1, pages: 1,
+  fileSize: 45, createdAt: '2026-01-02T00:00:00Z', version: 2, contentSha256: 'a'.repeat(64), reviewStatus: 'APPROVED' };
+const h5 = 'http://127.0.0.1:5173/h5/';
+const pageOf = <T,>(items: T[]) => ({ items, page: 1, pageSize: 20, total: items.length, totalPages: items.length ? 1 : 0 });
+const reply = (data: unknown) => (route: Route) => route.fulfill({ json: ok(data) });
 const browserErrors = new WeakMap<Page, string[]>();
 
 test.beforeEach(async ({ page }) => {
-  const errors: string[] = []; browserErrors.set(page, errors);
+  const errors: string[] = [];
+  browserErrors.set(page, errors);
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
-  await page.route('**/healthz', (route) => route.fulfill({ json: ok({ status: 'UP' }) }));
+  await page.route('**/healthz*', reply({ status: 'UP' }));
+  await page.route('**/api/v1/auth/me*', reply(account));
+  await page.route('**/api/v1/events/recent*', reply([]));
+  await page.route('**/api/v1/events/stream*', (route) => route.fulfill({
+    status: 200, contentType: 'text/event-stream', body: 'retry: 60000\n: fixture\n\n',
+  }));
+  await page.route('**/api/v1/dashboard/summary*', reply({
+    tenantId, snapshotAt: Date.now(), totalOrders: 0, totalSales: 0, todayOrders: 0, todaySales: 0,
+    pendingPayOrders: 0, readyShipOrders: 0, trend: [], topProducts: [],
+  }));
+  await page.route('**/api/v1/orders?*', reply(pageOf([])));
+  await page.route('**/api/v1/orders', reply(pageOf([])));
+  await page.route('**/ai/v1/knowledge/docs*', reply([doc]));
+  await page.route('**/ai/v1/marketing/tasks*', reply(pageOf([])));
+  await page.route('**/api/v1/orders/guest/list', reply([]));
 });
 
 test.afterEach(async ({ page }) => expect(browserErrors.get(page) ?? [], '浏览器控制台不应出现错误').toEqual([]));
 
-test('B 端：搜索知识库 → RAG 验证 → 生成报告 → 审批', async ({ page }) => {
-  await page.route('**/ai/v1/qa/ask', (route) => route.fulfill({ json: ok({ answer: '返青期应先查墒情，再按苗情追肥。', citations: [{ docTitle: '小麦种植指南', pageNumber: 8, chunkText: '返青期管理建议', similarityScore: 0.91 }] }) }));
-  await page.route('**/ai/v1/marketing/generate', (route) => route.fulfill({ json: ok({ thought_chain: [{ agent_name: 'TrendAgent', output_summary: '需求分析完成' }, { agent_name: 'CopywriterAgent', output_summary: '文案完成' }, { agent_name: 'ComplianceAgent', output_summary: '合规通过' }], copies: [{ channel: 'MOMENTS', title: '于庄好物', content: '合作社直发的小磨香油。', call_to_action: '立即了解' }], compliance: { score: 96, passed: true, risk_terms_detected: [], revision_suggestions: [] }, review_status: 'PENDING_REVIEW' }) }));
+test('B 端按已审核的资料检索，核对生成的全文后才能批准该版本', async ({ page }) => {
+  const input = { product_name: '合成样品', selling_points: ['合成原料'], target_audience: null,
+    channel_preferences: ['MOMENTS', 'RED_BOOK', 'LIVESTREAM'] };
+  const draft = { taskId: 7, mode: 'template', templateStages: ['trend', ...input.channel_preferences], replayed: false,
+    thought_chain: [{ agent_name: 'TrendAgent', output_summary: '合成摘要' }],
+    copies: input.channel_preferences.map(channel => ({ channel, title: '合成标题', content: '合成正文', call_to_action: '查看说明' })),
+    compliance: { score: 100, passed: true, risk_terms_detected: [], revision_suggestions: [] },
+    review_status: 'PENDING_HUMAN_REVIEW' };
+  const contentSha256 = 'b'.repeat(64);
+  const task = { id: 7, tenantId, productName: input.product_name, complianceScore: 100, compliancePassed: true,
+    reviewStatus: draft.review_status, createdBy: 'fixture', createdAt: '2026-01-02T00:00:00Z' };
+  let generated = false;
+  let approvals = 0;
+  await page.route('**/ai/v1/qa/ask', reply({ mode: 'generated', answer: '本周记录苗情。[依据1]',
+    citations: [{ tenantId, docTitle: doc.title, version: doc.version, contentSha256: doc.contentSha256,
+      pageNumber: 1, chunkText: '本周记录苗情。', similarityScore: 0.91 }] }));
+  await page.route('**/ai/v1/marketing/generate', async route => {
+    expect(route.request().postDataJSON()).toEqual(input);
+    expect(Boolean(route.request().headers()['x-idempotency-key'])).toBe(true);
+    generated = true;
+    await reply(draft)(route);
+  });
+  await page.route('**/ai/v1/marketing/tasks*', route => reply(pageOf(generated ? [task] : []))(route));
+  await page.route('**/ai/v1/marketing/tasks/7', reply({ task, request: input, draft, contentSha256, approvalMatches: false }));
+  await page.route('**/ai/v1/marketing/tasks/7/approve', async route => {
+    expect(route.request().method()).toBe('POST');
+    expect(route.request().postDataJSON()).toEqual({ contentSha256, comment: '' });
+    approvals += 1;
+    task.reviewStatus = 'APPROVED';
+    await reply(task)(route);
+  });
   await page.goto('/b/knowledge');
   await page.getByLabel('搜索知识文献').fill('小麦');
-  await expect(page.getByText('于庄小麦种植指南')).toHaveCount(2);
-  await page.locator('button:visible').filter({ hasText: '检索验证' }).first().click();
-  await page.getByRole('textbox').last().fill('返青期如何追肥？');
-  await page.getByRole('dialog').getByRole('button', { name: '检索' }).click();
-  await expect(page.getByText(/返青期应先查墒情/)).toBeVisible();
-  await page.getByRole('button', { name: '关闭' }).click();
+  await expect(page.getByText(doc.title, { exact: true }).filter({ visible: true })).toBeVisible();
+  await page.getByRole('button', { name: '农技检索验证' }).click();
+  const panel = page.getByRole('dialog');
+  await panel.getByLabel('农技问题').fill('本周怎么记录苗情？');
+  await panel.getByRole('button', { name: '检索', exact: true }).click();
+  await expect(panel.getByText(/本周记录苗情/).filter({ visible: true }).first()).toBeVisible();
+  await panel.getByRole('button', { name: '关闭', exact: true }).click();
   await page.goto('/b/agents');
-  await page.getByRole('button', { name: /小磨香油/ }).click();
+  await page.locator('#product-name').fill(input.product_name);
+  await page.locator('#selling-points').fill(input.selling_points[0]);
   await page.getByRole('button', { name: /开始生成/ }).click();
-  await expect(page.getByRole('button', { name: /审批通过并同步/ })).toBeVisible();
-  await page.getByRole('button', { name: /审批通过并同步/ }).click();
-  await expect(page.getByText(/审批通过，已同步/)).toBeVisible();
+  await page.getByRole('button', { name: '核对原稿' }).click();
+  await expect(panel.getByText('合成正文')).toHaveCount(3);
+  const approve = panel.getByRole('button', { name: '批准本版' });
+  await expect(approve).toBeDisabled();
+  await panel.getByRole('checkbox').check();
+  await approve.click();
+  await expect(panel).toBeHidden();
+  await expect(page.getByRole('row').filter({ hasText: input.product_name })).toContainText('已通过');
+  expect(approvals).toBe(1);
 });
 
-test('H5：浏览商品 → 表单校验 → 成功下单', async ({ page }) => {
-  const product = { id: 1, skuCode: 'OIL-01', spuName: '于庄小磨香油', price: 39.9, stock: 12, status: 'ON_SALE', tenantId: 'tenant_yuzhuang_001', description: '古法石磨', imageUrl: '' };
-  await page.route('**/api/v1/products', (route) => route.fulfill({ json: ok([product]) }));
-  await page.route('**/api/v1/orders/checkout', (route) => route.fulfill({ json: ok({ orderNo: 'ORD-E2E-001', totalAmount: 39.9, status: 'PENDING_PAY', expireTime: null }) }));
-  await page.goto('http://127.0.0.1:5173/h5/');
-  await expect(page.getByText('于庄小磨香油')).toBeVisible();
-  await page.getByRole('button', { name: /立即抢购/ }).click();
-  await page.getByRole('button', { name: /立即抢购 ¥/ }).click();
+test('H5 校验收货表单，提交一次含报价与独立恢复凭证的订单', async ({ page }) => {
+  const product = { id: 1, skuCode: 'OIL-01', spuName: '合成小磨香油', price: 39.9, stock: 12, status: 'ON_SALE', tenantId,
+    description: '合成商品', imageUrl: '' };
+  let count = 0;
+  const orderNo = 'ORD' + '2'.repeat(21);
+  await page.route('**/api/v1/products*', reply([product]));
+  await page.route('**/api/v1/orders/checkout', async route => {
+    const { items, recoveryToken } = route.request().postDataJSON();
+    expect(items).toEqual([{ skuId: product.id, quantity: 1, expectedUnitPrice: product.price }]);
+    const intent = route.request().headers()['x-idempotency-key'];
+    expect(Boolean(intent && typeof recoveryToken === 'string' && recoveryToken.length === 32 && !intent.includes(recoveryToken))).toBe(true);
+    count += 1;
+    await reply({ orderNo, totalAmount: product.price, status: 'STOCK_CONFIRMED', replayed: false,
+      queryToken: recoveryToken, expireTime: Date.now() + 60000 })(route);
+  });
+  await page.goto(h5);
+  await expect(page.getByText(product.spuName)).toBeVisible();
+  await page.getByRole('button', { name: /立即下单/ }).click();
+  const submit = page.getByRole('button', { name: /提交订单/ });
+  await submit.click();
   await expect(page.getByText('请填写收货人姓名')).toBeVisible();
-  await page.getByRole('button', { name: /一键填入演示/ }).click();
-  await page.getByRole('button', { name: /立即抢购 ¥/ }).click();
-  await expect(page.getByText('ORD-E2E-001')).toBeVisible();
+  expect(count).toBe(0);
+  await page.locator('#receiver-name').fill('合成测试');
+  await page.locator('#receiver-phone').fill('13' + '0'.repeat(9));
+  await page.locator('#receiver-address').fill('仅限隔离验证用模拟收货信息');
+  await submit.click();
+  await expect(page.getByRole('dialog').getByText(orderNo)).toBeVisible();
+  expect(count).toBe(1);
 });
 
-test('关键页面无严重或致命 a11y 问题', async ({ page }) => {
-  await page.route('**/api/v1/products', (route) => route.fulfill({ json: ok([]) }));
-  for (const url of ['/b/dashboard', '/b/knowledge', '/b/agents', '/b/orders']) {
+async function checkAccess(page: Page, dialog = false) {
+  const builder = new AxeBuilder({ page });
+  if (dialog) builder.include('[role="dialog"]');
+  const results = await builder.analyze();
+  const issues = results.violations.filter(item => ['serious', 'critical'].includes(item.impact ?? ''))
+    .map(item => ({ rule: item.id, targets: item.nodes.map(node => node.target) }));
+  expect.soft(issues, page.url()).toEqual([]);
+}
+
+test('验证受保护的工作台、检索对话框与 H5 有效页面无严重无障碍问题', async ({ page }) => {
+  await page.route('**/api/v1/products*', reply([]));
+  for (const [url, title] of [['/b/dashboard', '产业治理大盘'], ['/b/knowledge', '农技知识库'],
+    ['/b/agents', '营销 Agent 协同台'], ['/b/orders', '订单与出库流水']]) {
     await page.goto(url);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), `${url} 不应横向溢出`).toBe(true);
-    const results = await new AxeBuilder({ page }).analyze();
-    expect(results.violations.filter((item) => ['serious', 'critical'].includes(item.impact ?? ''))).toEqual([]);
+    await expect(page.getByRole('heading', { name: title, exact: true, level: 2 })).toBeVisible();
+    expect.soft(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), url).toBe(true);
+    await checkAccess(page);
+    if (url === '/b/knowledge') {
+      await page.getByRole('button', { name: '农技检索验证' }).click();
+      await expect(page.getByRole('dialog')).toBeVisible();
+      await checkAccess(page, true);
+      await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click();
+    }
   }
-  await page.goto('/b/knowledge');
-  await page.locator('button:visible').filter({ hasText: '农技检索验证' }).click();
-  await page.waitForTimeout(400);
-  let results = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
-  expect(results.violations.filter((item) => ['serious', 'critical'].includes(item.impact ?? ''))).toEqual([]);
-  await page.getByRole('button', { name: '关闭' }).click();
-  await page.goto('/b/dashboard');
-  await page.getByRole('button', { name: '清屏' }).click();
-  await page.waitForTimeout(400);
-  results = await new AxeBuilder({ page }).include('[role="alertdialog"]').analyze();
-  expect(results.violations.filter((item) => ['serious', 'critical'].includes(item.impact ?? ''))).toEqual([]);
-  await page.goto('http://127.0.0.1:5173/h5/');
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'H5 不应横向溢出').toBe(true);
-  results = await new AxeBuilder({ page }).analyze();
-  expect(results.violations.filter((item) => ['serious', 'critical'].includes(item.impact ?? ''))).toEqual([]);
+  await page.goto(h5);
+  await expect(page.getByRole('main')).toBeVisible();
+  expect.soft(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'H5').toBe(true);
+  await checkAccess(page);
 });

@@ -3,18 +3,14 @@
 import { useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { KeyRound, Loader2, ShieldAlert } from 'lucide-react';
-import { changePassword, toApiError } from '@/lib/http';
-import { getStoredUser } from '@/lib/auth';
-import { resolveRoleHome } from '@/lib/config';
+import { useQueryClient } from '@tanstack/react-query';
+import { changePassword, fetchMe, setAccessToken, toApiError } from '@/lib/http';
+import { setCurrentUser, signalSessionChange } from '@/lib/auth';
+import { DEFAULT_TENANT, setTenant } from '@/lib/tenant';
 
-/**
- * 首次登录强制改密页（阶段 A）。
- *
- * <p>演示账号/管理员重置后的账号以 {@code mustChangePassword=true} 登录，必须先改密才能进入
- * 业务分区。新密码需满足服务端 {@code PasswordPolicy}（≥8 位且含字母与数字）。
- */
 export default function ChangePasswordPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -32,12 +28,31 @@ export default function ChangePasswordPage() {
     setBusy(true);
     try {
       await changePassword(currentPassword, newPassword);
-      const user = getStoredUser();
-      router.replace(resolveRoleHome(user?.role));
     } catch (err) {
-      setError(toApiError(err).message);
+      const failure = toApiError(err);
+      if (failure.httpStatus === 401) {
+        // The current password may simply be wrong. Check the session separately.
+        try { await fetchMe(); } catch (check) {
+          if (toApiError(check).httpStatus === 401) {
+            finishSession();
+            return;
+          }
+        }
+      }
+      setError(failure.message);
       setBusy(false);
+      return;
     }
+    finishSession();
+  }
+
+  function finishSession() {
+    setAccessToken(null);
+    queryClient.clear();
+    setCurrentUser(null);
+    signalSessionChange();
+    setTenant(DEFAULT_TENANT);
+    router.replace('/login');
   }
 
   return (
@@ -49,7 +64,7 @@ export default function ChangePasswordPage() {
           </span>
           <div>
             <h1 className="text-xl font-bold tracking-tight text-slate-900">首次登录 · 修改密码</h1>
-            <p className="mt-1 text-xs text-slate-400">为保障账号安全，请设置新的登录密码</p>
+            <p className="mt-1 text-xs text-slate-400">修改成功后，请使用新密码重新登录</p>
           </div>
         </div>
 

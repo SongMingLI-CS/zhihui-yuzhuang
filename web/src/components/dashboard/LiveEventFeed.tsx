@@ -1,9 +1,10 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Radio, RefreshCw, Wifi, WifiOff } from 'lucide-react';
 import { EVENT_STREAM_URL, fetchRecentEvents, toApiError } from '@/lib/http';
 import type { EventItem } from '@/lib/types';
+import { eventWindow, EventReconciler } from '@/lib/eventWindow';
 
 /**
  * 真实业务事件流（阶段 D：替换客户端模拟流水）。
@@ -28,65 +29,64 @@ export function LiveEventFeed() {
   const [events, setEvents] = useState<EventItem[]>([]);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const cursorRef = useRef<number>(0);
-  const seenRef = useRef<Set<number>>(new Set());
+  const [feed] = useState(() => new EventReconciler());
 
-  const append = useCallback((items: EventItem[]) => {
-    if (items.length === 0) return;
-    setEvents((prev) => {
-      const merged = [...prev];
-      for (const item of items) {
-        if (seenRef.current.has(item.id)) continue;
-        seenRef.current.add(item.id);
-        merged.push(item);
-      }
-      merged.sort((a, b) => b.id - a.id);
-      return merged.slice(0, MAX_ROWS);
-    });
-  }, []);
-
-  // 首屏 + 轮询兜底（SSE 不可用时仍可用）
+  // Always refresh the whole visible window. Older ids can commit late or change status.
   const poll = useCallback(async () => {
+    const request = feed.start();
     try {
-      const items = await fetchRecentEvents(cursorRef.current || null, 30);
-      if (items.length > 0) {
-        append(items);
-        cursorRef.current = Math.max(cursorRef.current, items[items.length - 1].id);
-      }
+      const items = await fetchRecentEvents(null, MAX_ROWS);
+      const merged = feed.finish(request, items);
+      if (!merged) return;
+      setEvents(merged);
       setError(null);
     } catch (err) {
+      if (feed.finish(request, []) === null) return;
+      setEvents([]);
       setError(toApiError(err).message);
     }
-  }, [append]);
+  }, [feed]);
 
   useEffect(() => {
+    let active = true;
     void poll();
     const timer = window.setInterval(() => void poll(), 15_000);
-    return () => window.clearInterval(timer);
-  }, [poll]);
-
-  // SSE 实时推送（同源 Cookie 会话自动携带）
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
-    const source = new EventSource(EVENT_STREAM_URL, { withCredentials: true });
-    source.addEventListener('open', () => {
-      setConnected(true);
-      setError(null);
+    const source = typeof EventSource === 'undefined' ? null
+      : new EventSource(EVENT_STREAM_URL, { withCredentials: true });
+    source?.addEventListener('open', () => {
+      if (active) setConnected(true);
     });
-    const onEvent = (e: MessageEvent) => {
+    source?.addEventListener('event', (frame) => {
+      if (!active) return;
       try {
-        const item = JSON.parse(e.data) as EventItem;
-        append([item]);
-        cursorRef.current = Math.max(cursorRef.current, item.id);
+        const item = JSON.parse((frame as MessageEvent<string>).data) as EventItem;
+        if (typeof item?.summary !== 'string' || typeof item?.status !== 'string') return;
+        feed.frame(item);
+        setEvents((rows) => eventWindow(rows, [item]));
       } catch {
-        // 忽略无法解析的事件
+        // A malformed frame cannot replace the last complete snapshot.
       }
+    });
+    source?.addEventListener('reset', () => {
+      if (!active) return;
+      feed.reset();
+      setEvents([]);
+      void poll();
+    });
+    if (source) source.onerror = () => {
+      if (!active) return;
+      setConnected(false);
+      feed.reset();
+      setEvents([]);
+      void poll();
     };
-    source.addEventListener('event', onEvent as EventListener);
-    source.onerror = () => setConnected(false);
-    return () => source.close();
-  }, [append]);
-
+    return () => {
+      active = false;
+      feed.reset();
+      window.clearInterval(timer);
+      source?.close();
+    };
+  }, [feed, poll]);
   const recent = events.slice(0, 20);
 
   return (

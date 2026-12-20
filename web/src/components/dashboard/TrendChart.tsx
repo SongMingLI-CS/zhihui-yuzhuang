@@ -28,7 +28,7 @@ function areaGradient(from: string): LinearGradientObject {
   };
 }
 
-/** 图表 A：近 7 日订单与营收增长趋势（ECharts 折线面积图） */
+/** 图表 A：近 7 日订单与订单金额增长趋势（ECharts 折线面积图） */
 export function TrendChart({ data, height = 280 }: TrendChartProps) {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
@@ -50,7 +50,7 @@ export function TrendChart({ data, height = 280 }: TrendChartProps) {
             .map((p) => {
               const v = p.value;
               const display =
-                p.seriesName === '营收' ? `¥${Number(v).toLocaleString('zh-CN')}` : `${v} 单`;
+                p.seriesName === '订单金额' ? `¥${Number(v).toLocaleString('zh-CN')}` : `${v} 单`;
               return `${p.marker}${p.seriesName}：<b>${display}</b>`;
             })
             .join('<br/>');
@@ -84,7 +84,7 @@ export function TrendChart({ data, height = 280 }: TrendChartProps) {
         },
         {
           type: 'value',
-          name: '营收(元)',
+          name: '订单金额(元)',
           nameTextStyle: { color: '#cbd5e1', fontSize: 10, padding: [0, -6, 0, 0] },
           splitLine: { show: false },
           axisLabel: {
@@ -110,7 +110,7 @@ export function TrendChart({ data, height = 280 }: TrendChartProps) {
           areaStyle: { color: areaGradient('rgba(44,114,74,0.26)') },
         },
         {
-          name: '营收',
+          name: '订单金额',
           type: 'line',
           smooth: true,
           symbol: 'circle',

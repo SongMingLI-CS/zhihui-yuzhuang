@@ -6,16 +6,16 @@ import { usePathname } from 'next/navigation';
 import { ArrowUpRight, Wheat } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { APP_SHORT } from '@/lib/config';
-import { getStoredUser, subscribeAuth } from '@/lib/auth';
+import { getCurrentUser, subscribeAuth } from '@/lib/auth';
 import type { UserInfo } from '@/lib/types';
 import { navItemsForRole } from './navItems';
 
 export function Sidebar({ mobile = false, onNavigate }: { mobile?: boolean; onNavigate?: () => void }) {
   const pathname = usePathname();
-  const [user, setUser] = useState<UserInfo | null>(null);
+  const [user, setUser] = useState<UserInfo | null>(getCurrentUser);
 
   useEffect(() => {
-    setUser(getStoredUser());
+    setUser(getCurrentUser());
     return subscribeAuth((u) => setUser(u));
   }, []);
 
@@ -37,7 +37,7 @@ export function Sidebar({ mobile = false, onNavigate }: { mobile?: boolean; onNa
       </div>
 
       {/* 导航（按角色过滤；服务端仍强校验） */}
-      <nav className="flex-1 space-y-1 px-3" aria-label="运营指挥">
+      <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3" aria-label="运营指挥">
         <p className="px-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-brand-200">
           运营指挥
         </p>

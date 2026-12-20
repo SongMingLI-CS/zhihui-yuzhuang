@@ -4,12 +4,14 @@ import { useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { Loader2, LogIn, ShieldCheck, Wheat } from 'lucide-react';
 import { login, setAccessToken, toApiError } from '@/lib/http';
-import { persistUser, setCurrentUser } from '@/lib/auth';
+import { useQueryClient } from '@tanstack/react-query';
+import { signalSessionChange, setCurrentUser } from '@/lib/auth';
 import { resolveTenant, setTenant } from '@/lib/tenant';
 import { APP_SHORT, resolveRoleHome } from '@/lib/config';
 
 export default function LoginPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -22,18 +24,29 @@ export default function LoginPage() {
     setBusy(true);
     try {
       const res = await login({ username: username.trim(), password });
+      const home = resolveRoleHome(res.user.role);
+      if (home === '/login' && !res.mustChangePassword && !res.user.mustChangePassword) {
+        queryClient.clear();
+        setAccessToken(null);
+        setCurrentUser(null);
+        signalSessionChange();
+        setError('当前账号未开通运营工作台，请使用有权限的账号。');
+        setBusy(false);
+        return;
+      }
       // 令牌仅在内存保存；会话主体依托服务端下发的 HttpOnly Cookie
       setAccessToken(res.token);
-      persistUser(res.user);
+      queryClient.clear();
+      signalSessionChange();
       setCurrentUser(res.user);
       // 受保护端点租户取 JWT tenantId：登录后租户选择器应锁定为账号所属租户
       setTenant(resolveTenant(res.user.tenantId));
-      if (res.mustChangePassword) {
+      if (res.mustChangePassword || res.user.mustChangePassword) {
         router.replace('/change-password');
         return;
       }
       // 角色分区落地：商家 / 政府 / 村委 / 平台管理员各入其首页
-      router.replace(resolveRoleHome(res.user.role));
+      router.replace(home);
     } catch (err) {
       setError(toApiError(err).message);
       setBusy(false);

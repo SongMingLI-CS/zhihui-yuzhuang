@@ -8,7 +8,7 @@ import { Providers } from './Providers';
 import { SessionGuard } from './SessionGuard';
 
 /** 无导航壳的独立页面（登录 / 首次改密） */
-const BARE_PATHS = ['/login', '/change-password'];
+const BARE_PATHS = ['/login'];
 
 /** 全局壳：左侧深色导航 + 右侧顶栏/内容区（含路由级会话守卫） */
 export function AppShell({ children }: { children: ReactNode }) {
@@ -29,13 +29,16 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, [menuOpen]);
 
   // 登录/改密页全屏独立，不渲染导航壳
+  if (pathname === '/change-password') {
+    return <Providers><SessionGuard key={pathname}>{children}</SessionGuard></Providers>;
+  }
   if (BARE_PATHS.includes(pathname)) {
     return <Providers>{children}</Providers>;
   }
 
   return (
     <Providers>
-      <SessionGuard>
+      <SessionGuard key={pathname}>
         <div className="flex h-dvh overflow-hidden bg-[var(--canvas)]">
           <div className="hidden lg:block"><Sidebar /></div>
           {menuOpen && (

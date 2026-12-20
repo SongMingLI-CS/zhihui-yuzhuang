@@ -7,7 +7,7 @@ import { askAgriStreaming, toApiError } from '@/lib/http';
 import { AGRI_QUICK_QUESTIONS } from '@/lib/demo';
 import { newDemoRequestId } from '@/lib/format';
 import { getTenant } from '@/lib/tenant';
-import type { AgriCategory, Citation } from '@/lib/types';
+import type { AgriCategory, AgriQAResponse, Citation } from '@/lib/types';
 import { Badge } from '@/components/ui/Badge';
 
 interface QaDrawerProps {
@@ -27,6 +27,7 @@ interface QaMessage {
   category?: AgriCategory;
   citations?: Citation[];
   disclaimer?: string | null;
+  mode?: AgriQAResponse['mode'];
   requestId?: string;
 }
 
@@ -49,11 +50,6 @@ function inferCategory(q: string): AgriCategory {
   if (/肥|追肥|氮磷钾|返青|水肥|灌溉|浇水|叶面/.test(q)) return 'FERTILIZER';
   if (/政策|补贴|扶持|乡村振兴|保险|惠农/.test(q)) return 'POLICY';
   return 'GENERAL';
-}
-
-function similarityPct(s: number): string {
-  const v = Math.max(0, Math.min(1, s));
-  return `${(v * 100).toFixed(1)}%`;
 }
 
 /** 检索阶段状态提示（防幻觉链路：切片召回 → Top-K 排序 → 生成） */
@@ -160,7 +156,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
         onToken: (token) => setMsgs((prev) => prev.map((msg) => msg.id === assistantId ? { ...msg, content: msg.content + token } : msg)),
         onCitations: (citations) => setMsgs((prev) => prev.map((msg) => msg.id === assistantId ? { ...msg, citations } : msg)),
       });
-      setMsgs((prev) => prev.map((msg) => msg.id === assistantId ? { ...msg, citations: data.citations ?? [], disclaimer: data.disclaimer } : msg));
+      setMsgs((prev) => prev.map((msg) => msg.id === assistantId ? { ...msg, citations: data.citations ?? [], disclaimer: data.disclaimer, mode: data.mode } : msg));
     } catch (err) {
       const e = toApiError(err);
       setMsgs((prev) => prev.map((msg) => msg.id === assistantId ? { ...msg, content: `${e.message}（${e.code}）`, error: true } : msg));
@@ -196,7 +192,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
               <Badge tone="violet">沙盒</Badge>
             </h3>
             <p className="mt-0.5 text-xs text-slate-400">
-              知识库切片 Top-K 召回 → DeepSeek 生成 · 逐条附相似度与来源溯源
+              先检索已审核资料，再按可用依据生成或展示原文
             </p>
           </div>
           <button
@@ -212,7 +208,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
         {/* 提示条 */}
         <div className="flex items-center gap-2 border-b border-slate-100 bg-slate-50/70 px-5 py-2 text-[11px] text-slate-500">
           <ShieldCheck size={13} className="text-brand-600" />
-          回答均基于租户“{tenant.name}”可见知识切片，仅当相似度达到阈值时给出结论（防幻觉）
+          在租户“{tenant.name}”可见范围及公共资料中检索。检索分仅用于排序，请结合原文核对。
         </div>
 
         {/* 消息区 */}
@@ -265,7 +261,10 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
                         {m.content}
                       </div>
 
-                      {m.citations && m.citations.length > 0 && (
+                        {m.mode && <p className="text-xs text-slate-500">
+                          {m.mode === 'generated' ? 'AI 选取原句，请核对出处' : m.mode === 'evidence_only' ? '仅展示检索资料' : '缺少可用依据'}
+                        </p>}
+                        {m.citations && m.citations.length > 0 && (
                         <div>
                           <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
                             <FileSearch size={12} />
@@ -279,19 +278,21 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
                               >
                                 <div className="mb-1 flex flex-wrap items-center gap-2">
                                   <span className="text-xs font-semibold text-slate-700">
-                                    {i + 1}. {c.docTitle}
+                                      [{i + 1}] {c.docTitle} · v{c.version} · {c.tenantId === 'global' ? '公共库' : '本租户'}
                                   </span>
-                                  <Badge tone={c.similarityScore >= 0.8 ? 'green' : c.similarityScore >= 0.6 ? 'amber' : 'slate'}>
-                                    相似度 {similarityPct(c.similarityScore)}
+                                  <Badge tone="slate">
+                                    检索分 {Number.isFinite(c.similarityScore) ? c.similarityScore.toFixed(4) : '—'}
                                   </Badge>
                                   {c.pageNumber != null && (
                                     <span className="text-[10px] text-slate-400">P{c.pageNumber}</span>
                                   )}
                                 </div>
-                                <p className="flex items-start gap-1 text-xs leading-5 text-slate-500">
-                                  <Quote size={11} className="mt-0.5 shrink-0 text-slate-300" />
-                                  <span className="line-clamp-3">{c.chunkText}</span>
-                                </p>
+                                <details className="text-xs leading-5 text-slate-600">
+                                  <summary className="cursor-pointer"><Quote size={11} className="mr-1 inline" />展开依据 {i + 1} 的原文</summary>
+                                  {c.validUntil && <p>有效期 {c.validFrom} 至 {c.validUntil}</p>}
+                                  <p className="whitespace-pre-wrap break-words">{c.chunkText}</p>
+                                  <p className="break-all text-slate-500">SHA-256 {c.contentSha256}</p>
+                                </details>
                               </li>
                             ))}
                           </ul>
@@ -332,6 +333,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={onKeyDown}
               rows={2}
+              aria-label="农技问题"
               placeholder="输入农技问题，如：冬小麦纹枯病如何防治？"
               className="scrollbar-thin min-h-[52px] flex-1 resize-none rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-700 outline-none transition placeholder:text-slate-300 focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
             />

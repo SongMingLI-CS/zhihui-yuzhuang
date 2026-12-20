@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { BookOpen, Check, Copy, MessageCircle, Mic2, ShieldCheck } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { Badge } from '@/components/ui/Badge';
@@ -29,7 +29,9 @@ interface CopyPreviewProps {
 /** 分渠道文案矩阵预览（Tab 切换 + 一键复制） */
 export function CopyPreview({ copies, riskTerms = [] }: CopyPreviewProps) {
   const [active, setActive] = useState<MarketingChannel | null>(copies[0]?.channel ?? null);
-  const [copied, setCopied] = useState<boolean>(false);
+  const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const request = useRef(0);
 
   const activeItem = useMemo(
     () => copies.find((c) => c.channel === active) ?? copies[0] ?? null,
@@ -39,13 +41,18 @@ export function CopyPreview({ copies, riskTerms = [] }: CopyPreviewProps) {
   const copyActive = async () => {
     if (!activeItem) return;
     const payload = `${activeItem.title}\n\n${activeItem.content}\n\n${activeItem.call_to_action}`;
+    const ticket = ++request.current;
+    setFailed(false);
+    setCopied(false);
     try {
       await navigator.clipboard.writeText(payload);
     } catch {
-      // 非安全上下文降级：无剪贴板权限时静默
+      if (ticket === request.current) setFailed(true);
+      return;
     }
+    if (ticket !== request.current) return;
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    window.setTimeout(() => { if (ticket === request.current) setCopied(false); }, 1600);
   };
 
   if (!copies.length) {
@@ -66,7 +73,7 @@ export function CopyPreview({ copies, riskTerms = [] }: CopyPreviewProps) {
             <button
               key={c.channel}
               type="button"
-              onClick={() => setActive(c.channel)}
+              onClick={() => { ++request.current; setCopied(false); setFailed(false); setActive(c.channel); }}
               className={cn(
                 'inline-flex shrink-0 items-center gap-2 rounded-xl border px-3.5 py-2.5 text-left transition',
                 isActive
@@ -98,7 +105,7 @@ export function CopyPreview({ copies, riskTerms = [] }: CopyPreviewProps) {
         <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5">
           <div className="flex items-center gap-2 text-[11px] text-slate-400">
             <ShieldCheck size={12} className="text-brand-500" />
-            AI 初稿 · 已通过 ComplianceAgent 自动脱敏，请运营复核后发布
+            初稿预览 · 请在台账核实审批结果
           </div>
           <button
             type="button"
@@ -114,7 +121,7 @@ export function CopyPreview({ copies, riskTerms = [] }: CopyPreviewProps) {
             {copied ? '已复制整篇' : '复制文案'}
           </button>
         </div>
-
+        {failed && <p role="alert" className="px-4 pt-3 text-xs text-red-700">复制失败，请手动选择文案。</p>}
         {activeItem && (
           <div className="space-y-3 p-4">
             {/* 标题 */}
