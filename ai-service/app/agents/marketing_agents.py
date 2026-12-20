@@ -3,20 +3,9 @@
 三个 Agent 的职责边界（由 :class:`app.services.marketing_service.MarketingOrchestrator`
 串联为流水线）：
 
-1. **TrendAgent（热点捕捉）**：结合豫东平原民俗、鹿邑老子文化、农历节气，为特产
-   提炼 2~3 个富有乡土文化底蕴与共情力的营销故事切入点（story angle）。
-2. **CopywriterAgent（文案生成）**：针对目标渠道（朋友圈 / 小红书 / 直播口播）
-   生成差异化文案：朋友圈短平快带烟火气、小红书痛点对比 + 干净配料表 + 种草标签、
-   直播口播快节奏排比 + 痛点反问 + 价格锚点。
-3. **ComplianceAgent（合规质检）**：严格依照《广告法》对文案二次质检——识别剔除
-   极限绝对化用语（最 / 第一 / 顶级…）、严防食用农产品宣称疾病预防/治疗功效，
-   输出 0-100 合规评分并在必要时做脱敏替换。
-
-运行韧性：
-- 未配置 DeepSeek 密钥（或显式 ``force_offline=True``）时，三个 Agent 自动切换到
-  确定性 Mock 模板链路（高质量预置文案），保证离线单测与前端联调畅通；
-- 配置密钥时优先调用 DeepSeek 生成富文本，任何异常 / 解析失败都会安全回退到
-  模板链路，绝不把异常抛给 HTTP 层。
+1. TrendAgent 按产品请求选择故事方向，创意不能替代商品事实。
+2. CopywriterAgent 为选定渠道分别起草。编排层通过请求独立的 GenerationTrace 控制模板许可。
+3. ComplianceAgent 按本地词表提示风险，未命中只表示可进入人工复核。
 """
 
 from __future__ import annotations
@@ -31,28 +20,44 @@ from app.schemas.marketing import (
     CHANNEL_LABELS,
     DEFAULT_CHANNELS,
     ComplianceReport,
-    MarketingChannel,
     MarketingCopyItem,
     MarketingGenerateRequest,
 )
 
 logger = logging.getLogger(__name__)
 
-# 卖点不足时的确定性兜底卖点（不含广告法违禁词）
-FALLBACK_SELLING_POINTS: List[str] = [
-    "传统工艺制作",
-    "无任何添加剂",
-    "源头直供，产地现发",
-]
+# Missing product facts must remain unknown. Culture prompts are creative angles only.
+FALLBACK_SELLING_POINTS = ["未提供卖点，请先核对标签及商品信息"]
+
+
+class TemplateDisabledError(RuntimeError):
+    """An unavailable provider must not silently switch to a template."""
+
+
+class GenerationTrace:
+    def __init__(self, allow_template: bool):
+        self.allowed = allow_template
+        self.templates: list[str] = []
+
+    def fallback(self, stage: str) -> None:
+        if not self.allowed:
+            raise TemplateDisabledError(stage)
+        self.templates.append(stage)
+
+
+def _string(value, limit: int) -> str:
+    if not isinstance(value, str) or len(value) > limit:
+        return ""
+    return value.strip()
 
 # ---------------------------------------------------------------- LLM JSON 解析
 
 def _extract_json(text: str):
-    """从 LLM 返回文本中稳健提取 JSON（兼容 markdown 代码围栏 / 前后缀说明）。
+    """只接收完整的 JSON 值，允许外层 Markdown 代码围栏。
 
     解析失败返回 None，由调用方安全回退模板链路。
     """
-    if not text:
+    if not isinstance(text, str) or not text or len(text) > 24000:
         return None
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -63,35 +68,11 @@ def _extract_json(text: str):
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
 
-    for open_ch, close_ch in (("{", "}"), ("[", "]")):
-        start = cleaned.find(open_ch)
-        if start == -1:
-            continue
-        depth = 0
-        in_str = False
-        esc = False
-        for i in range(start, len(cleaned)):
-            ch = cleaned[i]
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-            else:
-                if ch == '"':
-                    in_str = True
-                elif ch == open_ch:
-                    depth += 1
-                elif ch == close_ch:
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            return json.loads(cleaned[start : i + 1])
-                        except (json.JSONDecodeError, ValueError):
-                            break
-    return None
+    # Preserve the root value. Searching for "{" first turns a valid array into its first object.
+    try:
+        return json.loads(cleaned)
+    except (ValueError, RecursionError):
+        return None
 
 
 class _AgentBase:
@@ -124,39 +105,18 @@ class _AgentBase:
             )
             return text or None
         except Exception as exc:  # noqa: BLE001 - 任何 LLM 异常一律安全降级
-            logger.warning("Agent 调用 DeepSeek 失败，回退模板链路: %s", exc)
+            logger.warning("marketing_provider_fallback type=%s", type(exc).__name__)
             return None
 
 
 # ================================================================ TrendAgent
 
-# 乡土文化切入点素材池（豫东平原民俗 / 鹿邑老子文化 / 农历节气），
-# 措辞均已规避广告法绝对化用语与疾病宣称，可安全作为良性基线。
+# Creative prompts must not turn into assertions about a specific product.
 CULTURE_POOL: List[dict] = [
-    {
-        "angle_title": "老子故里 · 道法自然",
-        "hook": "鹿邑是老子故里，村里做手艺也信一个“道法自然”——不赶工、不抢快，让老物件一圈一圈稳稳转出真滋味。",
-    },
-    {
-        "angle_title": "应季农时 · 白露收麻",
-        "hook": "豫东有句老话叫“白露到，芝麻摇”。于庄人只收应季原料，晾足了再慢慢做，一年就出这么几批，香得扎实。",
-    },
-    {
-        "angle_title": "灶台上的乡愁",
-        "hook": "小时候村口作坊一开张，满街都是那股香。如今走得再远，一口熟悉的家乡味，总能把人拽回老家的灶台边。",
-    },
-    {
-        "angle_title": "老把式守艺",
-        "hook": "做了一辈子手艺的老把式说：好不好，全在慢火候、慢功夫里。机器图快，做不出这层实打实的厚香。",
-    },
-    {
-        "angle_title": "人情往来 · 年节馈赠",
-        "hook": "豫东人家走亲戚、备年货，讲究带点实在的好东西。一样土生土长的特产拎上门，是十里八乡都认的老礼数。",
-    },
-    {
-        "angle_title": "给家人的安心",
-        "hook": "配料干干净净，是敢给自家孩子吃、给老人尝的东西，才敢放心装好卖给你。",
-    },
+    {"angle_title": "家常搭配", "hook": "询问读者平常怎样搭配，邀请分享食用习惯。"},
+    {"angle_title": "节气餐桌", "hook": "从当季餐桌切入，未确认的产季和原产地不要写。"},
+    {"angle_title": "选购清单", "hook": "邀请顾客逐项查看标签信息，缺少依据时先向商家核实。"},
+    {"angle_title": "家乡记忆", "hook": "邀请顾客分享故事，避免把创意当作生产历史。"},
 ]
 
 
@@ -177,22 +137,22 @@ class TrendAgent(_AgentBase):
     def _summarize(self, product_name: str, angles: List[dict]) -> str:
         labels = "、".join(f"“{a['angle_title']}”" for a in angles)
         return (
-            f"结合豫东平原民俗、鹿邑老子文化与农历节气，为「{product_name}」"
-            f"提炼 {len(angles)} 个乡土切入点：{labels}"
+            f"为「{product_name}」"
+            f"整理出 {len(angles)} 个创意方向：{labels}"
         )
 
     async def run(
-        self, request: MarketingGenerateRequest
+        self, request: MarketingGenerateRequest, *, trace: GenerationTrace | None = None
     ) -> tuple[List[dict], str]:
         """提炼 2~3 个故事切入点，返回 ``(angles, summary)``。"""
         product_name = request.product_name
-        angles = self._choose_angles(product_name)
+        angles: List[dict] = []
 
         llm = self._enabled_llm()
         if llm is not None:
             system = (
                 "你是“智汇于庄”特产营销策划，深谙豫东平原民俗、鹿邑老子文化与农历节气。"
-                "请为特产提炼 3 个富有乡土文化底蕴与共情力的营销故事切入点。"
+                "请提炼 3 个创意方向。方向不是商品事实，不得补造来源、品质、认证或历史。"
                 "铁律：文案严禁出现“最、第一、顶级、国家级”等广告法绝对化用语，"
                 "严禁任何疾病预防/治疗宣称。只输出 JSON，不输出任何解释。"
             )
@@ -205,17 +165,20 @@ class TrendAgent(_AgentBase):
                 [{"role": "system", "content": system}, {"role": "user", "content": user}]
             )
             parsed = _extract_json(raw) if raw else None
-            if isinstance(parsed, list) and len(parsed) >= 2:
+            if isinstance(parsed, list) and 2 <= len(parsed) <= 3:
                 candidate: List[dict] = []
                 for item in parsed:
                     if isinstance(item, dict):
-                        title = str(item.get("angle_title") or "").strip()
-                        hook = str(item.get("hook") or "").strip()
+                        title = _string(item.get("angle_title"), 120)
+                        hook = _string(item.get("hook"), 500)
                         if title and hook:
                             candidate.append({"angle_title": title, "hook": hook})
-                if candidate:
+                if len(candidate) == len(parsed):
                     angles = candidate[:3]
-
+        if not angles:
+            if trace is not None:
+                trace.fallback("trend")
+            angles = self._choose_angles(product_name)
         summary = self._summarize(product_name, angles)
         return angles, summary
 
@@ -228,21 +191,11 @@ class CopywriterAgent(_AgentBase):
     agent_name = "CopywriterAgent"
 
     def _effective_points(self, request: MarketingGenerateRequest) -> List[str]:
-        """返回 3 条以上卖点（不足时补确定性兜底卖点）。"""
-        points: List[str] = []
-        for point in request.selling_points or []:
-            text = point.strip()
-            if text:
-                points.append(text)
-        idx = 0
-        while len(points) < 3:
-            points.append(FALLBACK_SELLING_POINTS[idx % len(FALLBACK_SELLING_POINTS)])
-            idx += 1
-        return points
+        return list(request.selling_points or FALLBACK_SELLING_POINTS)
 
     @staticmethod
     def _audience(request: MarketingGenerateRequest) -> str:
-        return request.target_audience or "注重健康与真材实料的家庭"
+        return request.target_audience or "其他对商品感兴趣的顾客"
 
     # ------------------------------------------------ 离线模板（确定性高质量预置）
 
@@ -250,73 +203,26 @@ class CopywriterAgent(_AgentBase):
         self,
         request: MarketingGenerateRequest,
         channel: str,
-        angles: List[dict],
         points: List[str],
-        audience: str,
     ) -> MarketingCopyItem:
         product = request.product_name
-        p1, p2, p3 = points[0], points[1], points[2]
-        primary = angles[0] if angles else {"angle_title": "", "hook": ""}
-
-        if channel == "MOMENTS":
-            title = f"{product}｜{primary['angle_title']}"
-            content = "\n".join(
-                [
-                    primary["hook"],
-                    "",
-                    f"{product}，{p1}、{p2}，实打实的本分味道。",
-                    "厨房里随手一拌一蘸，就是老家的烟火气。",
-                    f"给{audience}备上一份，大人小孩都喜爱。",
-                ]
-            )
-            call_to_action = "想要的乡亲，评论区扣个「1」，我挨个给您留。"
-        elif channel == "RED_BOOK":
-            title = f"被反复问到的{product}，今天认真种个草🌿"
-            content = "\n".join(
-                [
-                    "先来一个扎心对比 👇",
-                    "货架上同类一堆，添加剂说明长长一串；它呢，配料表干干净净，主打一个简单实在。",
-                    "",
-                    f"「{product}」好在哪：",
-                    f"· {p1}",
-                    f"· {p2}",
-                    f"· {p3}",
-                    "",
-                    "没有乱七八糟的添加，打开就是那种踏实、本真的香气。",
-                    "拌凉菜、做蘸料、烧菜收尾滴两滴，香得全家追着问。",
-                    "",
-                    f"适合：{audience}",
-                    "",
-                    "#于庄特产 #传统工艺 #无添加 #干净配料表 #家乡好物",
-                ]
-            )
-            call_to_action = "链接放主页啦～真心安利，吃完记得回来反馈"
-        else:  # LIVESTREAM
-            title = f"{product}｜直播间同款，今天这波别错过"
-            content = "\n".join(
-                [
-                    "家人们都别划走，听我把话说完！",
-                    f"{product}，{p1}、{p2}、{p3}。",
-                    "",
-                    "你品品，同样是花钱，你是想要添加剂占半页的，",
-                    "还是想要一瓶配料表干净到一眼能看明白的？",
-                    "",
-                    "咱于庄人自己吃啥就卖啥，做得慢、做得细，开瓶那股香是实打实的。",
-                    "拌菜香、蘸料香、烧菜收尾更香，家里的老人小孩都能放心吃。",
-                    "",
-                    "价格咱也不玩虚的，今天这一大瓶，够全家吃上一两个月，",
-                    "值不值，你心里有杆秤！",
-                ]
-            )
-            call_to_action = "想要的家人们抓紧拍 2 瓶，我再给您捎 1 瓶小样，倒计时 5 秒，上链接！"
-
-        return MarketingCopyItem(
-            channel=channel,  # type: ignore[arg-type]
-            title=title,
-            content=content,
-            call_to_action=call_to_action,
-        )
-
+        facts = "、".join(points)
+        drafts = {
+            "MOMENTS": (
+                f"分享一款特产｜{product}", f"今天想和大家聊聊{product}。商家提供的信息有{facts}。",
+                "有想了解的细节，请留言，核实后回复。",
+            ),
+            "RED_BOOK": (
+                f"{product}选购笔记", f"选购前先看看商家的介绍：{facts}。\n再和商品页及实物标签逐项核对。",
+                "收藏这份笔记，下次选购前再对照看看。",
+            ),
+            "LIVESTREAM": (
+                f"直播介绍｜{product}", f"欢迎来到直播间。今天介绍{product}，商家提供了这些信息：{facts}。",
+                "欢迎提问。库存、价格和配送请以订单页为准。",
+            ),
+        }
+        title, content, cta = drafts[channel]
+        return MarketingCopyItem(channel=channel, title=title, content=content, call_to_action=cta)
     # ------------------------------------------------ 单渠道生成（LLM 优先 + 模板兜底）
 
     async def _generate_one(
@@ -326,6 +232,7 @@ class CopywriterAgent(_AgentBase):
         angles: List[dict],
         points: List[str],
         audience: str,
+        trace: GenerationTrace | None,
     ) -> MarketingCopyItem:
         llm = self._enabled_llm()
         if llm is not None:
@@ -335,18 +242,19 @@ class CopywriterAgent(_AgentBase):
                     "避免营销腔。"
                 ),
                 "RED_BOOK": (
-                    "小红书：痛点对比 + 配料表干净 + 图文种草标签，emoji 适度，"
+                    "小红书：条理清晰的选购笔记，emoji 适度，"
                     "正文用分点与换行，结尾带话题标签。"
                 ),
                 "LIVESTREAM": (
-                    "直播口播：快节奏排比、痛点反问、价格锚点，口语化、有煽动力，"
+                    "直播口播：口语化、便于朗读，邀请观众提问，"
                     "适合主播连珠炮念稿。"
                 ),
             }.get(channel, "通用卖货文案")
             system = (
                 "你是“智汇于庄”金牌文案，为豫东鹿邑于庄土特产写卖货文案。"
                 f"目标渠道调性：{persona}。"
-                "铁律：严禁出现“最、第一、顶级、国家级、唯一、首选”等广告法绝对化用语；"
+                "只使用明确提供的商品事实。不得编造价格、功效、工艺、配方、产地、销量或认证。"
+                "严禁出现“最、第一、顶级、国家级、唯一、首选”等广告法绝对化用语，"
                 "严禁宣称疾病预防/治疗功效；只输出 JSON，不输出任何解释。"
             )
             angle_text = "；".join(f"{a['angle_title']}：{a['hook']}" for a in angles)
@@ -363,10 +271,10 @@ class CopywriterAgent(_AgentBase):
             )
             parsed = _extract_json(raw) if raw else None
             if isinstance(parsed, dict):
-                title = str(parsed.get("title") or "").strip()
-                content = str(parsed.get("content") or "").strip()
-                cta = str(parsed.get("call_to_action") or "").strip()
-                if title and content:
+                title = _string(parsed.get("title"), 150)
+                content = _string(parsed.get("content"), 4000)
+                cta = _string(parsed.get("call_to_action"), 300)
+                if title and content and cta:
                     return MarketingCopyItem(
                         channel=channel,  # type: ignore[arg-type]
                         title=title,
@@ -374,10 +282,12 @@ class CopywriterAgent(_AgentBase):
                         call_to_action=cta,
                     )
 
-        return self._template_item(request, channel, angles, points, audience)
+        if trace is not None:
+            trace.fallback(channel)
+        return self._template_item(request, channel, points)
 
     async def run(
-        self, request: MarketingGenerateRequest, angles: List[dict]
+        self, request: MarketingGenerateRequest, angles: List[dict], *, trace: GenerationTrace | None = None
     ) -> tuple[List[MarketingCopyItem], str]:
         """按渠道偏好生成文案矩阵，返回 ``(copies, summary)``。"""
         channels: List[str] = list(request.channel_preferences) or list(DEFAULT_CHANNELS)
@@ -386,7 +296,7 @@ class CopywriterAgent(_AgentBase):
 
         copies: List[MarketingCopyItem] = []
         for channel in channels:
-            item = await self._generate_one(request, channel, angles, points, audience)
+            item = await self._generate_one(request, channel, angles, points, audience, trace)
             copies.append(item)
 
         summary_parts = []
@@ -521,7 +431,7 @@ SUGGEST_MEDICAL = (
 def _dedupe_terms(found: List[str]) -> List[str]:
     """仅保留不被更长命中词包含的敏感词，避免“天下第一/第一”重复报告。"""
     kept: List[str] = []
-    for term in sorted(set(found), key=len, reverse=True):
+    for term in sorted(set(found), key=lambda item: (-len(item), item)):
         if any(term in k for k in kept):
             continue
         kept.append(term)
@@ -648,12 +558,7 @@ class ComplianceAgent:
                 )
             copies = sanitized_copies
 
-        logger.info(
-            "ComplianceAgent: score=%d passed=%s risk=%s",
-            report.score,
-            report.passed,
-            report.risk_terms_detected,
-        )
+        logger.info("marketing_compliance passed=%s risk_count=%d", report.passed, len(terms))
         return report, copies
 
 

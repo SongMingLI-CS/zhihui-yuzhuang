@@ -23,6 +23,7 @@ from typing import List, Optional, Sequence
 from openai import OpenAI
 
 from app.config import Settings, get_settings
+from app.capacity import before_call,after_call
 from app.db.session import Vector
 
 logger = logging.getLogger(__name__)
@@ -67,13 +68,8 @@ class Embedder:
             # 显式要求离线（测试/联调）：即使生产也尊重调用方显式意图
             self.mock = True
         elif effective_key:
-            self._client = OpenAI(api_key=effective_key, base_url=effective_base_url)
-            logger.info(
-                "Embedder 就绪(REAL) base_url=%s model=%s dim=%d",
-                effective_base_url,
-                self.model,
-                self.dim,
-            )
+            self._client = OpenAI(api_key=effective_key, base_url=effective_base_url,timeout=12.0,max_retries=0)
+            logger.info("embedding_configured dim=%d", self.dim)
         elif cfg.mock_allowed:
             self.mock = True
         else:
@@ -124,12 +120,20 @@ class Embedder:
         vectors: List[Vector] = []
         for start in range(0, len(texts), self.batch_size):
             batch = list(texts[start : start + self.batch_size])
+            before_call("embedding")
             response = self._client.embeddings.create(model=self.model, input=batch)
-            ordered = sorted(response.data, key=lambda item: item.index)
-            if len(ordered) != len(batch):
-                logger.warning("Embedding 返回条数(%d)与请求条数(%d)不一致", len(ordered), len(batch))
-            for item in ordered:
-                vectors.append(Vector(list(item.embedding)))
+            after_call("embedding",response)
+            items = list(response.data)
+            if (len(items)!=len(batch) or any(type(item.index) is not int for item in items)
+                    or {item.index for item in items}!=set(range(len(batch)))):
+                raise ValueError("向量响应编号不完整")
+            for item in sorted(items,key=lambda item:item.index):
+                values = item.embedding
+                if (not isinstance(values,(list,tuple)) or len(values)!=self.dim
+                        or any(type(x) not in (int,float) or not -3.4e38<=x<=3.4e38 or not math.isfinite(x) for x in values)
+                        or max(map(abs,values),default=0)<1e-37):
+                    raise ValueError("向量维度或数值无效")
+                vectors.append(Vector(list(values)))
         return vectors
 
     def embed_text(self, text: str) -> Vector:

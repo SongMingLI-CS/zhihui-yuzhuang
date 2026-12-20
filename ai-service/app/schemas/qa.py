@@ -37,15 +37,21 @@ class AgriQARequest(BaseModel):
 class Citation(BaseModel):
     """检索召回的高置信度引用来源（防幻觉溯源）。"""
 
+    tenantId: str = Field(description="资料授权域")
+    version: int = Field(ge=1, description="批准版本")
+    contentSha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    validFrom: str | None = None
+    validUntil: str | None = None
     docTitle: str = Field(..., description="来源文档标题")
     pageNumber: Optional[int] = Field(default=None, description="页码（可为空）")
     chunkText: str = Field(..., description="命中的文本片段")
-    similarityScore: float = Field(..., ge=0.0, le=1.0, description="语义相似度 0~1")
+    similarityScore: float = Field(..., ge=0.0, le=1.0, description="检索分数 0~1，融合排序时保留原始通道分数，不是置信概率")
 
 
 class AgriQAResponse(BaseModel):
     """农技问答响应载荷（data 字段内容）。"""
 
+    mode: Literal["generated", "evidence_only", "refused"]
     answer: str = Field(..., description="DeepSeek 结合召回语料生成的严谨回答")
     disclaimer: Optional[str] = Field(
         default=None,
@@ -53,5 +59,5 @@ class AgriQAResponse(BaseModel):
     )
     citations: list[Citation] = Field(
         default_factory=list,
-        description="pgvector 语义检索召回的高置信度依据",
+        description="通过域和版本校验的检索依据",
     )

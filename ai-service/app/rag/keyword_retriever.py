@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from app.config import Settings, get_settings
 from app.db.init_tables import KNOWLEDGE_CHUNK_TABLE
+from app.rag.visibility import VISIBLE_CHUNK
 from app.db.session import connection
 
 logger = logging.getLogger(__name__)
@@ -75,7 +76,7 @@ class KeywordRetriever:
         """执行关键词召回，返回按命中比例降序、且 ``score >= min_score`` 的至多 ``top_k`` 条。"""
         grams = extract_bigrams(query_text)
         if not grams:
-            logger.warning("关键词提取为空，跳过关键词召回 tenant=%s", tenant_id)
+            logger.warning("keyword_query_empty")
             return []
 
         n = len(grams)
@@ -84,7 +85,7 @@ class KeywordRetriever:
         )
         any_where = " OR ".join(f"chunk_text ILIKE %(kw{i})s" for i in range(n))
 
-        where = ["(tenant_id = %(tenant_id)s OR tenant_id = 'global')"]
+        where = [VISIBLE_CHUNK]
         params: Dict[str, Any] = {"tenant_id": tenant_id or "global"}
         for i, g in enumerate(grams):
             params[f"kw{i}"] = f"%{g}%"
@@ -95,9 +96,11 @@ class KeywordRetriever:
         params["prefetch"] = max(_PREFETCH_MIN, top_k * _PREFETCH_FACTOR)
 
         sql = f"""
-SELECT id, tenant_id, doc_title, page_number, category, chunk_text,
+SELECT c.metadata->>'version' AS version, c.metadata->>'contentSha256' AS content_sha256,
+       c.metadata->>'validFrom' AS valid_from, c.metadata->>'validUntil' AS valid_until,
+                   id, tenant_id, doc_title, page_number, category, chunk_text,
        ({cond}) AS kw_hits
-FROM {KNOWLEDGE_CHUNK_TABLE}
+FROM {KNOWLEDGE_CHUNK_TABLE} AS c
 WHERE {where_sql}
   AND ({any_where})
 ORDER BY kw_hits DESC, id ASC
@@ -110,7 +113,7 @@ LIMIT %(prefetch)s
                     await cur.execute(sql, params)
                     rows = await cur.fetchall()
         except Exception:  # noqa: BLE001 - 检索失败向上抛由编排层统一降级
-            logger.exception("关键词召回失败 tenant=%s category=%s", tenant_id, category)
+            logger.error("keyword_retrieval_failed")
             raise
 
         top_k = max(1, int(top_k))
@@ -123,7 +126,11 @@ LIMIT %(prefetch)s
                 continue
             hits.append({
                 "id": row.get("id"),
-                "tenant_id": row.get("tenant_id") or tenant_id,
+                "tenant_id": row["tenant_id"],
+                "version": int(row["version"]),
+                "content_sha256": row["content_sha256"],
+                "valid_from": row.get("valid_from"),
+                "valid_until": row.get("valid_until"),
                 "doc_title": row.get("doc_title"),
                 "page_number": row.get("page_number"),
                 "category": row.get("category"),
@@ -133,10 +140,7 @@ LIMIT %(prefetch)s
             if len(hits) >= top_k:
                 break
 
-        logger.info(
-            "关键词召回完成 tenant=%s 关键词=%d 命中=%d/%d (top_k=%d min_score=%.2f)",
-            tenant_id, n, len(hits), len(rows), top_k, min_score,
-        )
+        logger.info("keyword_candidates hits=%d fetched=%d limit=%d",len(hits),len(rows),top_k)
         return hits
 
 

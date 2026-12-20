@@ -1,49 +1,18 @@
-"""特产营销多 Agent 生成与合规质检全链路验证脚本（离线确定性强）。
-
-覆盖任务验收点：
-1. 服务级：POST /ai/v1/marketing/generate 的编排器输出完整
-   ``thought_chain``（TrendAgent→CopywriterAgent→ComplianceAgent）、
-   ``copies``（朋友圈/小红书/直播三套差异化文案）与 ``compliance`` 质检报告；
-2. 合规拦截：故意传入含违规敏感词的产品名（如“天下第一治胃病神油”）时，
-   ComplianceAgent 能准确捕捉并扣分（passed=False、score 低于阈值、
-   risk_terms_detected 命中、revision_suggestions 给出整改建议），
-   且对已生成的文案执行脱敏替换；
-3. 规则引擎：直接断言「最强 / 顶级 / 包治百病」等典型违禁词可被命中；
-4. HTTP 路由级：请求头携带 ``X-Tenant-Id``，返回 HTTP 200 且外层严格包裹
-   ``code == "00000"``，data 内含完整 thought_chain / copies / compliance /
-   review_status（固定 PENDING_HUMAN_REVIEW）；
-5. 运行韧性：营销链路与数据库无耦合——不打开任何连接池即可离线跑通
-   （DeepSeek 未配置时自动回退高质量 Mock 模板，接口绝不崩毁）。
-
-运行方式（验收命令，二者均可）：
-    python -m pytest tests/test_marketing_flow.py
-    python tests/test_marketing_flow.py
-全部断言通过时退出码为 0。
-
-说明：为保证用例在任何环境（含 CI 配置了真实 DEEPSEEK_API_KEY）下都确定可复现，
-本脚本在导入 app 前将 ``DEEPSEEK_API_KEY`` 置空并对 HTTP 路由单例强制离线，
-仅验证“离线 Mock 模板链路 + 确定性规则质检”这条韧性主路径。
-"""
-
+"""离线合成的营销生成、质检与路由验证。数据库由草稿写入替身代替。"""
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
+import secrets
 import sys
 from pathlib import Path
-from typing import Dict, List
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 # 将 ai-service 根目录插入 sys.path，保证 `import app.*` 可解析
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
-# 强制离线：必须在导入 app.main（其模块级调用 get_settings 并缓存）之前置空，
-# 保证 HTTP 路由与编排器均走确定性 Mock 模板链路。
-os.environ["DEEPSEEK_API_KEY"] = ""
-os.environ.pop("EMBEDDING_API_KEY", None)
 
 from app.agents import marketing_agents  # noqa: E402
 from app.schemas.base import ApiResponse  # noqa: E402
@@ -55,13 +24,16 @@ from app.schemas.marketing import (  # noqa: E402
 from app.services.marketing_service import MarketingOrchestrator  # noqa: E402
 
 logger = logging.getLogger("test_marketing_flow")
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-)
 
-# ---------- 测试常量 ----------
-TARGET_TENANT = "tenant_yuzhuang_001"
+def _offline() -> MarketingOrchestrator:
+    return MarketingOrchestrator(
+        force_offline=True,
+        llm=SimpleNamespace(available=False),
+        settings=SimpleNamespace(mock_allowed=True),
+    )
+
+
+TARGET_TENANT = "synthetic-owner"
 COMPLIANCE_PASS_THRESHOLD = marketing_agents.COMPLIANCE_PASS_THRESHOLD
 
 # 良性验收载荷（对应验收 curl 用例）
@@ -78,9 +50,6 @@ VIOLATING_PAYLOAD = {
     "selling_points": ["古法研磨", "无任何添加剂"],
     "channel_preferences": ["MOMENTS", "RED_BOOK", "LIVESTREAM"],
 }
-
-# 进程内状态：全流程只执行一次，pytest 多个用例复用结果
-_STATE: Dict[str, object] = {"passed": None}
 
 _EXPECTED_AGENT_SEQUENCE = ["TrendAgent", "CopywriterAgent", "ComplianceAgent"]
 _EXPECTED_CHANNELS = {"MOMENTS", "RED_BOOK", "LIVESTREAM"}
@@ -160,7 +129,7 @@ def _concat_copy_text(item: dict) -> str:
 async def _service_level_checks() -> dict:
     """MarketingOrchestrator 编排器级断言（良性 + 违规，均强制离线）。"""
     summary: dict = {}
-    orchestrator = MarketingOrchestrator(force_offline=True)
+    orchestrator = _offline()
 
     # ---- 1) 良性载荷：三套文案 + 满分合规 ----
     resp_ok = await orchestrator.generate(
@@ -229,71 +198,82 @@ async def _service_level_checks() -> dict:
     return summary
 
 
-# ---------------------------------------------------------------- HTTP 路由级断言
-
 async def _http_level_checks() -> dict:
-    """HTTP 路由级断言：httpx ASGITransport 直连 ASGI 应用。
+    from httpx import ASGITransport, AsyncClient
+    from app.api import marketing
+    from app.auth import AuthError, ROLE_COOPERATIVE, ROLE_GOVERNMENT, create_token
+    from app.main import app
 
-    营销链路与数据库无耦合，ASGITransport 不触发 lifespan，
-    因此无需打开任何连接池即可离线验证。
-    """
-    from httpx import ASGITransport, AsyncClient  # noqa: PLC0415
+    url = "/ai/v1/marketing/generate"
+    summary = {}
+    active = AsyncMock()
+    create = AsyncMock(return_value=37)
+    reserve = AsyncMock(return_value=None)
+    with (
+        patch("app.auth.jwt_secret", return_value=secrets.token_hex(32)),
+        patch("app.auth.require_active", active),
+        patch.object(marketing, "_get_service", return_value=_offline()),
+        patch.object(marketing.MarketingTaskService, "create", create),
+        patch.object(marketing.MarketingTaskService, "reserve", reserve),
+    ):
+        def headers(role):
+            token = create_token("operator", role, TARGET_TENANT)
+            return {"Authorization": "Bearer " + token, "X-Tenant-Id": "other"}
 
-    from app.api import marketing as marketing_api  # noqa: PLC0415
-    from app.main import app  # noqa: PLC0415
-
-    # 强制 HTTP 单例走离线模板，保证与 shell 环境是否存在真实 Key 无关
-    marketing_api._service = MarketingOrchestrator(force_offline=True)
-
-    summary: dict = {}
-    transport = ASGITransport(app=app)
-    # 阶段 B：营销端点需认证；使用与 backend 同契约的令牌（租户来自身份）
-    from app.auth import ROLE_COOPERATIVE, create_token  # noqa: PLC0415
-
-    auth_headers = {
-        "X-Tenant-Id": TARGET_TENANT,
-        "Authorization": "Bearer "
-        + create_token("coop001", ROLE_COOPERATIVE, TARGET_TENANT, user_id=2),
-    }
-    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-        cases = [
-            {"name": "benign", "payload": BENIGN_PAYLOAD, "expect_passed": True},
-            {"name": "violating", "payload": VIOLATING_PAYLOAD, "expect_passed": False},
-        ]
-        for case in cases:
-            resp = await client.post(
-                "/ai/v1/marketing/generate",
-                json=case["payload"],
-                headers=auth_headers,
-            )
-            assert resp.status_code == 200, f"http[{case['name']}] HTTP {resp.status_code}"
-            body = resp.json()
-            assert body["code"] == "00000", (
-                f"http[{case['name']}] 外层 code 应为 00000，实际 {body['code']}"
-            )
-            data = body.get("data")
-            assert isinstance(data, dict), f"http[{case['name']}] data 缺失"
-            assert isinstance(data.get("thought_chain"), list) and len(data["thought_chain"]) >= 3
-            copies = data.get("copies")
-            assert isinstance(copies, list) and len(copies) == 3
-            compliance = data.get("compliance")
-            assert isinstance(compliance, dict)
-            assert compliance["passed"] is case["expect_passed"], (
-                f"http[{case['name']}] passed 不符预期"
-            )
-            assert data.get("review_status") == REVIEW_STATUS_PENDING_HUMAN_REVIEW
-            logger.info(
-                "HTTP[%s] 200 code=00000 passed=%s score=%d copies=%d",
-                case["name"],
-                compliance["passed"],
-                compliance["score"],
-                len(copies),
-            )
-            summary[f"http_{case['name']}"] = compliance["score"]
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://offline.invalid") as client:
+            anonymous = await client.post(url, json=BENIGN_PAYLOAD)
+            assert anonymous.status_code == 401
+            denied = await client.post(url, json=BENIGN_PAYLOAD, headers=headers(ROLE_GOVERNMENT))
+            assert denied.status_code == 403
+            auth = headers(ROLE_COOPERATIVE)
+            active.side_effect = AuthError(401, "A1002", "请重新登录")
+            expired = await client.post(url, json=BENIGN_PAYLOAD, headers=auth)
+            assert expired.status_code == 401
+            create.assert_not_awaited()
+            active.side_effect = None
+            assert (await client.post(url, json=BENIGN_PAYLOAD, headers=auth)).status_code == 400
+            reserve.assert_not_awaited()
+            for case, payload, passed in (
+                ("benign", BENIGN_PAYLOAD, True), ("violating", VIOLATING_PAYLOAD, False)
+            ):
+                auth["X-Idempotency-Key"] = "synthetic-generation-" + case
+                response = await client.post(url, json=payload, headers=auth)
+                assert response.status_code == 200
+                body = response.json()
+                assert body["code"] == "00000" and body["requestId"]
+                parsed = MarketingGenerateResponse.model_validate(body["data"])
+                _assert_response_skeleton(parsed, tenant=TARGET_TENANT,
+                                          product_name=payload["product_name"], label=case)
+                assert parsed.compliance.passed is passed
+                assert parsed.taskId == 37
+                saved = create.await_args.kwargs
+                assert saved["tenant_id"] == TARGET_TENANT
+                assert saved["created_by"] == "operator" and saved["compliance_passed"] is passed
+                assert saved["intent"] == reserve.await_args.kwargs["intent"] == auth["X-Idempotency-Key"]
+                assert saved["user_id"] == reserve.await_args.kwargs["user_id"] == 1
+                assert parsed.mode == "template" and not parsed.replayed
+                summary["http_" + case] = parsed.compliance.score
+            reserve.return_value = parsed.model_copy(update={"replayed": True})
+            replay = await client.post(url, json=VIOLATING_PAYLOAD, headers=auth)
+            assert replay.status_code == 200 and replay.json()["data"]["replayed"]
+            assert create.await_count == 2
+            reserve.return_value = None
+            auth["X-Idempotency-Key"] = "new-offline-generation"
+            create.side_effect = RuntimeError("synthetic_write_failure")
+            preview = await client.post(url, json=BENIGN_PAYLOAD, headers=auth)
+            assert preview.status_code == 200
+            assert preview.json()["data"]["taskId"] is None
+            assert "synthetic_write_failure" not in preview.text
+            assert create.await_count == 3
+            with patch.object(marketing, "_get_service") as model:
+                reserve.side_effect = marketing.MarketingTaskError("pending")
+                assert (await client.post(url, json=BENIGN_PAYLOAD, headers=auth)).status_code == 409
+                reserve.side_effect = RuntimeError("storage_error")
+                assert (await client.post(url, json=BENIGN_PAYLOAD, headers=auth)).status_code == 503
+                model.assert_not_called()
+                assert create.await_count == 3
     return summary
 
-
-# ---------------------------------------------------------------- 统一入口
 
 async def _run_marketing_suite() -> dict:
     """单事件循环编排：服务级断言 + HTTP 级断言（无数据库依赖）。"""
@@ -301,29 +281,8 @@ async def _run_marketing_suite() -> dict:
     summary.update(await _http_level_checks())
     return summary
 
-
 def run_checks() -> dict:
-    """执行全流程（进程内幂等），所有断言通过则返回汇总。"""
-    if _STATE["passed"] is not None:
-        return _STATE["passed"]  # type: ignore[return-value]
-
-    print("=" * 64)
-    print("特产营销多 Agent 链路验证启动（离线 Mock 模板 + 规则质检）")
-    print("=" * 64)
-
-    summary = asyncio.run(_run_marketing_suite())
-
-    _STATE["passed"] = summary
-    print("=" * 64)
-    print(
-        f"营销链路断言通过 ✔  良性通过={summary.get('service_benign_passed')} "
-        f"违规命中={summary.get('service_violation_caught')} "
-        f"规则引擎={summary.get('rule_engine_ok')} "
-        f"HTTP良性评分={summary.get('http_benign')} "
-        f"HTTP违规评分={summary.get('http_violating')}"
-    )
-    print("=" * 64)
-    return summary
+    return asyncio.run(_run_marketing_suite())
 
 
 def _main() -> int:

@@ -1,0 +1,176 @@
+"""Small per-process budgets. Cancellation never grants a running thread's slot."""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import json
+import logging
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.responses import JSONResponse
+
+from app.schemas.base import ApiResponse, new_request_id
+
+logger = logging.getLogger(__name__)
+
+
+class Busy(RuntimeError):
+    """Local resource or per-request call limit reached."""
+
+
+class Capacity:
+    def __init__(self, limit: int):
+        if limit < 1:
+            raise ValueError("positive capacity required")
+        self.limit = limit
+        self.in_use = 0
+        self._lock = threading.Lock()
+
+    def take(self):
+        with self._lock:
+            if self.in_use >= self.limit:
+                raise Busy("capacity")
+            self.in_use += 1
+
+    def release(self):
+        with self._lock:
+            self.in_use -= 1
+
+    @asynccontextmanager
+    async def hold(self, seconds: float):
+        self.take()
+        try:
+            async with asyncio.timeout(seconds):
+                yield
+        finally:
+            self.release()
+
+
+class WorkerPool(Capacity):
+    def __init__(self, limit: int):
+        super().__init__(limit)
+        self._workers = ThreadPoolExecutor(limit,thread_name_prefix="ai-bounded")
+
+    async def run(self, fn, *args, timeout: float):
+        self.take()
+        try:
+            future = self._workers.submit(contextvars.copy_context().run, fn, *args)
+        except BaseException:
+            self.release()
+            raise
+        # A cancelled asyncio Future alone says nothing about the real work.
+        future.add_done_callback(lambda _:self.release())
+        return await asyncio.wait_for(asyncio.wrap_future(future),timeout=timeout)
+
+    def close(self):
+        self._workers.shutdown(wait=False,cancel_futures=True)
+
+
+class Meter:
+    """Count SDK entries including failures. No price schedule has been approved."""
+    def __init__(self, max_calls: int, *, expiry: float | None = None):
+        self.max_calls = max_calls
+        self.expiry = expiry
+        self._lock = threading.Lock()
+        self._attempts = {"chat":0,"embedding":0}
+        self._reported = self._tokens = 0
+        self._closed = False
+
+    def attempt(self, kind: str):
+        with self._lock:
+            if (self._closed or sum(self._attempts.values()) >= self.max_calls
+                    or (self.expiry is not None and time.monotonic() >= self.expiry)):
+                raise Busy("request budget")
+            self._attempts[kind] += 1
+
+    def record(self, kind: str, usage):
+        count = getattr(usage,"total_tokens",None)
+        if type(count) is int and count >= 0:
+            with self._lock:
+                self._tokens += count
+                self._reported += 1
+
+    def finish(self):
+        with self._lock:
+            self._closed = True
+
+    def snapshot(self):
+        with self._lock:
+            return {"attempts":self._attempts.copy(),"knownTokens":self._tokens,
+                    "unknownUsageCalls":sum(self._attempts.values())-self._reported,"cost":None}
+
+
+_current: contextvars.ContextVar[Meter | None] = contextvars.ContextVar("ai_meter",default=None)
+embedding_workers = WorkerPool(4)
+document_workers = WorkerPool(2)
+chat_capacity = Capacity(6)
+
+
+def before_call(kind: str):
+    meter = _current.get()
+    if meter:
+        meter.attempt(kind)
+
+
+def after_call(kind: str, response):
+    meter = _current.get()
+    if meter:
+        meter.record(kind,getattr(response,"usage",None))
+
+
+class RequestLimits:
+    """Apply deadlines to the ASGI task itself, including auth, body and persistence."""
+    def __init__(self, app, prefix: str):
+        self.app = app
+        self.routes = {
+            prefix+"/qa/ask": ("qa",Capacity(8),50,2),
+            prefix+"/knowledge/docs/upload": ("upload",Capacity(2),105,16),
+            prefix+"/marketing/generate": ("marketing",Capacity(3),100,4),
+        }
+        self.default = ("other",Capacity(32),15,0)
+        self.probe = ("probe",Capacity(4),5,0)
+        self.probes = {prefix+"/"+key for key in ("healthz","readyz","livez")}
+
+    async def __call__(self,scope,receive,send):
+        if scope["type"]!="http":
+            return await self.app(scope,receive,send)
+        ids = Headers(scope=scope).getlist("x-request-id")
+        rid = ids[0] if len(ids)==1 and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}",ids[0]) else new_request_id()
+        scope.setdefault("state",{})["request_id"]=rid
+        path = scope["path"]
+        if scope.get("root_path") and path.startswith(scope["root_path"]+"/"):
+            path = path[len(scope["root_path"]):]
+        name,gate,seconds,limit = self.routes.get(path,self.probe if path in self.probes else self.default)
+        start = time.monotonic()
+        meter = Meter(limit,expiry=start+seconds)
+        token = _current.set(meter)
+        status = 0
+        async def outbound(message):
+            nonlocal status
+            if message["type"]=="http.response.start":
+                status=message["status"]
+                headers=MutableHeaders(scope=message)
+                headers["X-Request-Id"]=rid
+                headers["Cache-Control"]="no-store"
+            await send(message)
+        try:
+            async with gate.hold(seconds):
+                await self.app(scope,receive,outbound)
+        except Exception as exc:
+            if status:
+                raise
+            code = 503 if isinstance(exc,Busy) else 504 if isinstance(exc,TimeoutError) else 500
+            logger.warning("request_failed request_id=%s type=%s",rid,type(exc).__name__)
+            payload = ApiResponse.fail(code="A5001", message="暂时无法完成请求，写入结果请先核对记录",request_id=rid)
+            response = JSONResponse(payload.model_dump(mode="json"),status_code=code)
+            await response(scope,receive,outbound)
+        finally:
+            meter.finish()
+            _current.reset(token)
+            logger.info("request_finished request_id=%s route=%s status=%d elapsed_ms=%d usage=%s",
+                        rid,name,status,int((time.monotonic()-start)*1000),json.dumps(meter.snapshot()))

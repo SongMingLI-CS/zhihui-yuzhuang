@@ -5,7 +5,7 @@
 .. code-block:: text
 
    MarketingGenerateRequest
-        │  X-Tenant-Id（租户隔离/日志）
+        │  租户由已核验的身份推导
         ▼
    ┌─────────────────┐
    │  TrendAgent      │  结合豫东民俗 / 老子文化 / 节气，提炼 2~3 个乡土切入点
@@ -22,13 +22,8 @@
    MarketingGenerateResponse
         （thought_chain + copies + compliance + review_status=PENDING_HUMAN_REVIEW）
 
-运行韧性（与 RAG 问答同源理念）：
-- 复用 ``app.config.get_settings()``（``deepseek_api_key`` / ``base_url``）与
-  ``app.llm.deepseek.DeepSeekChatClient`` 单例及其异常分型；
-- 未配置真实 API Key（或 ``force_offline=True``）时，编排器自动优雅回退到确定性
-  Mock 模板链路（高质量预置文案 + 规则合规），接口绝不崩毁、离线联调畅通；
-- 配置密钥时各 Agent 优先调用 DeepSeek 生成富文本，任何异常/解析失败都安全降级
-  回模板链路（见 :class:`app.agents.marketing_agents._AgentBase`）。
+使用共享模型客户端，每次请求独立记录各步骤来源。
+仅演示环境允许回退模板。模型不可用或返回无效格式时，禁用模板的请求立即中止。
 """
 
 from __future__ import annotations
@@ -38,6 +33,8 @@ from typing import Optional
 
 from app.agents.marketing_agents import (
     ComplianceAgent,
+    GenerationTrace,
+    TemplateDisabledError,
     CopywriterAgent,
     TrendAgent,
     compliance_summary,
@@ -81,7 +78,7 @@ class MarketingOrchestrator:
         self.online = online
         logger.info(
             "MarketingOrchestrator 就绪（%s）：TrendAgent→CopywriterAgent→ComplianceAgent",
-            "DeepSeek 在线" if online else "离线 Mock 模板",
+            "模型已配置" if online else ("离线模板" if cfg.mock_allowed else "不可用"),
         )
 
     async def generate(
@@ -91,20 +88,22 @@ class MarketingOrchestrator:
     ) -> MarketingGenerateResponse:
         """执行多 Agent 协同生成 + 合规质检全链路。
 
-        降级边界（阶段 F）：生产环境未配置 ``DEEPSEEK_API_KEY`` 且未显式 ``force_offline``
-        时抛 :class:`MarketingUnavailableError`，由路由返回明确“不可用”，
-        **不**返回离线模板伪装成真实生成结果。
+        模型不可用、输出格式无效或总时间到达时，依照本次运行模式决定能否降级。
         """
         if not self.online and not self.settings.mock_allowed:
             raise MarketingUnavailableError(
-                "生产环境未配置 DEEPSEEK_API_KEY：营销文案生成不可用（请配置密钥或开启 DEMO_MODE 演示）"
+                "当前没有可用的营销模型"
             )
 
-        # 1) TrendAgent：乡土文化切入点
-        angles, trend_summary = await self.trend_agent.run(request)
-
-        # 2) CopywriterAgent：分渠道差异化文案
-        copies, copy_summary = await self.copywriter_agent.run(request, angles)
+        trace = GenerationTrace(self.settings.mock_allowed)
+        try:
+            angles, trend_summary = await self.trend_agent.run(request, trace=trace)
+            copies, copy_summary = await self.copywriter_agent.run(request, angles, trace=trace)
+        except TemplateDisabledError as exc:
+            raise MarketingUnavailableError("无法生成有效的渠道文案") from exc
+        mode = "model" if not trace.templates else (
+            "template" if len(trace.templates) == 1 + len(copies) else "mixed"
+        )
 
         # 3) ComplianceAgent：广告法二次质检 + 脱敏替换
         compliance_report, sanitized_copies = self.compliance_agent.run(request, copies)
@@ -124,16 +123,11 @@ class MarketingOrchestrator:
             ),
         ]
 
-        logger.info(
-            "营销生成完成 tenant=%s product=%.40s copies=%d compliance_score=%d passed=%s",
-            tenant_id,
-            request.product_name,
-            len(sanitized_copies),
-            compliance_report.score,
-            compliance_report.passed,
-        )
+        logger.info("marketing_generated")
 
         return MarketingGenerateResponse(
+            mode=mode,
+            templateStages=trace.templates,
             thought_chain=thought_chain,
             copies=sanitized_copies,
             compliance=compliance_report,

@@ -2,7 +2,7 @@
 
 字段命名 / 语义与 ``docs/api-spec.yaml`` 统一响应包裹约定保持一致：
 - 外层一律使用 :class:`app.schemas.base.ApiResponse`（``code="00000"`` 表示成功）；
-- 路由从请求头 ``X-Tenant-Id`` 读取租户标识；
+- 租户来自已验证的账户，客户端不能通过头部选择写入范围。
 - ``review_status`` 固定为 ``PENDING_HUMAN_REVIEW``，契合 B 端“AI 初稿 +
   人工复核”的人机协同理念（合规脱敏后的文案仍需运营人员确认后发布）。
 
@@ -48,7 +48,7 @@ class MarketingGenerateRequest(BaseModel):
     selling_points: list[str] = Field(
         default_factory=list,
         max_length=10,
-        description="核心卖点（可为空，为空时由编排层补默认卖点）",
+        description="核心卖点（可为空，不补造产品事实）",
         examples=[["古法初榨", "无任何添加剂", "芝麻原香浓郁"]],
     )
     target_audience: Optional[str] = Field(
@@ -69,19 +69,23 @@ class MarketingGenerateRequest(BaseModel):
     @classmethod
     def _clean_product_name(cls, value: str) -> str:
         """去除首尾空白；空串直接由 min_length 拦下（422）。"""
-        return (value or "").strip()
+        value = (value or "").strip()
+        if len(value) < 2:
+            raise ValueError("产品名称过短")
+        return value
 
     @field_validator("selling_points")
     @classmethod
     def _clean_selling_points(cls, value: list[str]) -> list[str]:
-        """清洗卖点：去空白、去空项、单条限长 60 字、去重保序。"""
+        """清洗卖点：去空白、去空项、超出 60 字拒绝、去重保序。"""
         seen: set[str] = set()
         cleaned: list[str] = []
         for point in value or []:
             text = (point or "").strip()
             if not text:
                 continue
-            text = text[:60]
+            if len(text) > 60:
+                raise ValueError("单条卖点不得超过 60 字")
             if text in seen:
                 continue
             seen.add(text)
@@ -128,7 +132,7 @@ class MarketingCopyItem(BaseModel):
 class ComplianceReport(BaseModel):
     """广告法合规质检报告（ComplianceAgent 输出）。"""
 
-    score: int = Field(..., ge=0, le=100, description="合规评分 0-100（100=完全合规）")
+    score: int = Field(..., ge=0, le=100, description="规则评分 0-100，不能替代人工复核")
     passed: bool = Field(..., description="是否通过质检（存在任何风险词即不通过）")
     risk_terms_detected: list[str] = Field(
         default_factory=list,
@@ -143,6 +147,9 @@ class ComplianceReport(BaseModel):
 class MarketingGenerateResponse(BaseModel):
     """营销生成响应载荷（data 字段内容）。"""
 
+    mode: Literal["model", "mixed", "template", "legacy"] = "legacy"
+    templateStages: list[str] = Field(default_factory=list)
+    replayed: bool = False
     taskId: Optional[int] = Field(
         default=None, description="持久化任务 ID（用于审批/发布留痕；未落库时为 null）"
     )
@@ -176,11 +183,22 @@ class MarketingTaskItem(BaseModel):
     reviewedAt: str = ""
     reviewComment: str = ""
     publishedAt: str = ""
+    publishedBy: str = ""
+    publicationNote: str = ""
+
+
+class MarketingTaskDetail(BaseModel):
+    task: MarketingTaskItem
+    request: MarketingGenerateRequest
+    draft: MarketingGenerateResponse
+    contentSha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    approvalMatches: bool
 
 
 class MarketingTaskActionRequest(BaseModel):
     """审批/发布动作请求体。"""
 
+    contentSha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     comment: str = Field(default="", max_length=500, description="审批意见（可选）")
 
 
@@ -205,6 +223,7 @@ __all__ = [
     "ComplianceReport",
     "MarketingGenerateResponse",
     "MarketingTaskItem",
+    "MarketingTaskDetail",
     "MarketingTaskActionRequest",
     "MarketingTaskPage",
 ]

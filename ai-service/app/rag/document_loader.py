@@ -137,8 +137,7 @@ def _load_pdf(filename: str, raw: bytes) -> List[ExtractedPage]:
             try:
                 text = (page.extract_text() or "").strip()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("PDF 第 %d 页解析失败（已跳过）：%s", index, exc)
-                continue
+                raise DocumentValidationError("PDF 有页面无法解析，请检查文档") from exc
             if not text:
                 continue
             total_chars += len(text)
@@ -151,7 +150,7 @@ def _load_pdf(filename: str, raw: bytes) -> List[ExtractedPage]:
     except DocumentValidationError:
         raise
     except Exception as exc:  # noqa: BLE001
-        raise DocumentValidationError(f"PDF 解析失败：{exc}") from exc
+        raise DocumentValidationError("PDF 解析失败") from exc
 
 
 __all__ = [

@@ -8,30 +8,37 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from typing import Deque, Dict, Tuple
 
 
 class SlidingWindowLimiter:
     """按 key 的滑动窗口限流器（线程安全）。"""
 
-    def __init__(self, max_requests: int, window_seconds: float) -> None:
+    def __init__(self, max_requests: int, window_seconds: float, *, max_keys: int = 4096) -> None:
         self._max = max(1, max_requests)
         self._window = max(0.1, window_seconds)
-        self._events: Dict[str, Deque[float]] = defaultdict(deque)
+        self._max_keys = max(1,max_keys)
+        self._events: Dict[str, Deque[float]] = OrderedDict()
         self._lock = threading.Lock()
 
     def allow(self, key: str) -> Tuple[bool, int]:
         """尝试消费一次配额；返回 ``(是否允许, 剩余配额)``。"""
-        now = time.monotonic()
         with self._lock:
-            bucket = self._events[key]
+            now = time.monotonic()
             cutoff = now - self._window
-            while bucket and bucket[0] < cutoff:
+            # Ordered by last accepted event. Never evict a live quota.
+            while self._events and next(iter(self._events.values()))[-1] <= cutoff:
+                self._events.popitem(last=False)
+            if key not in self._events and len(self._events)>=self._max_keys:
+                return False,0
+            bucket = self._events.setdefault(key,deque())
+            while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
             if len(bucket) >= self._max:
                 return False, 0
             bucket.append(now)
+            self._events.move_to_end(key)
             return True, self._max - len(bucket)
 
     def reset(self) -> None:

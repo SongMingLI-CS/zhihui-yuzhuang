@@ -47,9 +47,9 @@ class ApiResponse(BaseModel, Generic[T]):
         message: str = MSG_SUCCESS,
     ) -> "ApiResponse[T]":
         """构造成功响应。"""
-        return cls(code=CODE_SUCCESS, message=message, data=data, request_id=request_id)
+        return cls(code=CODE_SUCCESS, message=message, data=data, requestId=request_id or new_request_id())
 
     @classmethod
     def fail(cls, code: str, message: str, *, request_id: str = "") -> "ApiResponse[None]":
         """构造业务失败响应（data 为空）。"""
-        return cls(code=code, message=message, data=None, request_id=request_id)
+        return cls(code=code, message=message, data=None, requestId=request_id or new_request_id())

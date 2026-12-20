@@ -25,6 +25,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from app.config import get_settings
+from app.db.session import connection
 from app.schemas.base import ApiResponse
 
 # 与 backend application.yml 的 yuzhuang.auth.secret 默认值保持一致（仅开发/演示）；
@@ -71,6 +72,7 @@ class Principal:
     username: str
     tenant_id: str
     role: str
+    security_revision: int = 0
 
     def has_role(self, roles: Iterable[str]) -> bool:
         return self.role in set(roles)
@@ -89,7 +91,12 @@ class AuthError(Exception):
 def jwt_secret() -> str:
     """生效的 JWT 密钥（未配置时回退开发默认值）。"""
     settings = get_settings()
-    return settings.auth_jwt_secret or DEV_JWT_SECRET
+    configured = settings.auth_jwt_secret or ""
+    if settings.is_production and (
+        not configured.strip() or configured == DEV_JWT_SECRET or len(configured.encode("utf-8")) < 32
+    ):
+        raise AuthError(503, "C5002", "身份验证配置不可用")
+    return configured or DEV_JWT_SECRET
 
 
 def create_token(
@@ -97,7 +104,8 @@ def create_token(
     role: str,
     tenant_id: str,
     *,
-    user_id: int = 0,
+    user_id: int = 1,
+    security_revision: int = 0,
     display_name: str = "",
     expire_seconds: int = 3600,
     secret: Optional[str] = None,
@@ -108,6 +116,7 @@ def create_token(
     payload = {
         "sub": username,
         "userId": user_id,
+        "securityRevision": security_revision,
         "tenantId": tenant_id,
         "role": role,
         "displayName": display_name or username,
@@ -129,60 +138,119 @@ def parse_token(token: str, *, secret: Optional[str] = None) -> Principal:
     if not token:
         raise AuthError(401, "A1002", "未携带访问令牌")
     parts = token.split(".")
-    if len(parts) != 3:
+    if len(parts) != 3 or not token.isascii() or len(token) > 8192:
         raise AuthError(401, "A1002", "令牌格式非法")
     signing_input = f"{parts[0]}.{parts[1]}"
     key = (secret if secret is not None else jwt_secret()).encode("utf-8")
     expected = hmac.new(key, signing_input.encode("ascii"), hashlib.sha256).digest()
     try:
         actual = _b64url_decode(parts[2])
+        if _b64url_encode(actual) != parts[2]:
+            raise ValueError("Noncanonical encoding")
     except Exception as exc:  # noqa: BLE001
         raise AuthError(401, "A1002", "令牌签名编码非法") from exc
     if not hmac.compare_digest(expected, actual):
         raise AuthError(401, "A1002", "令牌签名无效")
     try:
+        header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
         payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        raise AuthError(401, "A1002", "令牌载荷解析失败") from exc
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise AuthError(401, "A1002", "会话格式无效") from exc
+    if not isinstance(header, dict) or header.get("alg") != "HS256" or not isinstance(payload, dict):
+        raise AuthError(401, "A1002", "会话格式无效")
     exp = payload.get("exp")
-    if not isinstance(exp, (int, float)) or exp < time.time():
-        raise AuthError(401, "A1002", "令牌已过期")
+    if type(exp) is not int or exp <= time.time():
+        raise AuthError(401, "A1002", "会话已过期")
+    if (any(not isinstance(payload.get(k), str) or not payload[k].strip()
+            for k in ("sub", "role", "tenantId"))
+            or any(type(payload.get(k)) is not int or not 0 <= payload[k] < 2**63
+                   for k in ("userId", "securityRevision"))):
+        raise AuthError(401, "A1002", "请重新登录")
     return Principal(
-        user_id=payload.get("userId"),
-        username=payload.get("sub") or "",
-        tenant_id=payload.get("tenantId") or PUBLIC_TENANT_ID,
-        role=payload.get("role") or "",
+        user_id=payload["userId"], username=payload["sub"], tenant_id=payload["tenantId"],
+        role=payload["role"], security_revision=payload["securityRevision"],
     )
 
 
+def _cookie(request: Request, name: str, status: int, code: str) -> str | None:
+    # Do not let dictionary parsing silently choose between multiple browser scopes.
+    values = [
+        pair.partition("=")[2].strip()
+        for raw in request.headers.getlist("cookie") for pair in raw.split(";")
+        if pair.partition("=")[0].strip() == name
+    ]
+    if not values:
+        return None
+    if len(values) != 1 or not values[0] or any(c.isspace() for c in values[0]):
+        raise AuthError(status, code, "请刷新页面后重新登录")
+    return values[0]
+
+
 def extract_token(request: Request) -> Optional[str]:
-    """从 Authorization 头或会话 Cookie 提取令牌。"""
-    authorization = request.headers.get("Authorization") or request.headers.get("authorization")
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization[7:].strip()
-        if token:
-            return token
-    cookie = request.cookies.get(SESSION_COOKIE_NAME)
-    return cookie or None
+    """Fail closed on an incomplete or conflicting session."""
+    values = request.headers.getlist("authorization")
+    cookie = _cookie(request, SESSION_COOKIE_NAME, 401, "A1002")
+    if len(values) > 1:
+        raise AuthError(401, "A1002", "请重新登录")
+    if not values:
+        return cookie
+    scheme, _, token = values[0].partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token or (cookie is not None and cookie != token):
+        raise AuthError(401, "A1002", "请重新登录")
+    return token
 
 
-def optional_principal(request: Request) -> Optional[Principal]:
-    """解析匿名可选身份：无令牌返回 ``None``；无效令牌按匿名处理（不抛错）。"""
-    token = extract_token(request)
-    if not token:
-        return None
+def _check_csrf(request: Request) -> None:
+    if request.method in {"GET", "HEAD", "OPTIONS"} or _cookie(
+        request, SESSION_COOKIE_NAME, 401, "A1002"
+    ) is None:
+        return
+    cookie = _cookie(request, "yz_csrf", 403, "A1003")
+    proofs = request.headers.getlist("X-CSRF-Token")
+    proof = proofs[0] if len(proofs) == 1 else None
+    if (not cookie or not proof or not cookie.isascii() or not proof.isascii()
+            or not hmac.compare_digest(cookie, proof)):
+        raise AuthError(403, "A1003", "请刷新页面后重试")
+
+
+_SESSION_SQL = """
+SELECT must_change_password FROM v_active_session
+WHERE user_id = %s AND username = %s AND tenant_id = %s AND role = %s AND security_revision = %s
+"""
+
+
+async def require_active(principal: Principal) -> None:
     try:
-        return parse_token(token)
-    except AuthError:
-        return None
+        async with connection() as conn:
+            cursor = await conn.execute(_SESSION_SQL, (
+                principal.user_id, principal.username, principal.tenant_id, principal.role,
+                principal.security_revision,
+            ))
+            row = await cursor.fetchone()
+    except Exception as exc:
+        raise AuthError(503, "C5002", "会话状态暂不可用") from exc
+    if not row:
+        raise AuthError(401, "A1002", "请重新登录")
+    if row.get("must_change_password") is not False:
+        raise AuthError(403, "A1003", "请先修改初始密码")
 
 
-def resolve_principal(request: Request, allowed_roles: Sequence[str]) -> Principal:
-    """强制认证 + 角色校验；未认证抛 401，越权抛 403。"""
+async def optional_principal(request: Request) -> Optional[Principal]:
+    """Only a genuinely absent session may use the anonymous public fallback."""
     token = extract_token(request)
-    if not token:
-        raise AuthError(401, "A1002", "未登录或登录已过期")
+    if token is None:
+        return None
     principal = parse_token(token)
+    _check_csrf(request)
+    await require_active(principal)
+    return principal
+
+
+async def resolve_principal(request: Request, allowed_roles: Sequence[str]) -> Principal:
+    principal = await optional_principal(request)
+    if not principal:
+        raise AuthError(401, "A1002", "未登录或登录已过期")
     if allowed_roles and not principal.has_role(allowed_roles):
         raise AuthError(403, "A1003", "无权限访问该资源")
     return principal

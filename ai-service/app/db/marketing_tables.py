@@ -14,48 +14,31 @@ from __future__ import annotations
 import psycopg
 
 from app.config import get_settings
+from app.db.schema_sql import (
+    CREATE_MARKETING_TASK_INDEX_SQL,
+    CREATE_MARKETING_TASK_TABLE_SQL,
+    MARKETING_TASK_TABLE,
+    MARKETING_UPGRADE_SQL,
+    STATUS_APPROVED,
+    STATUS_PENDING,
+    STATUS_REJECTED,
+)
 
 settings = get_settings()
-
-MARKETING_TASK_TABLE = "t_marketing_task"
-
-# 审批状态
-STATUS_PENDING = "PENDING_HUMAN_REVIEW"
-STATUS_APPROVED = "APPROVED"
-STATUS_REJECTED = "REJECTED"
-
-CREATE_MARKETING_TASK_TABLE_SQL = f"""
-CREATE TABLE IF NOT EXISTS {MARKETING_TASK_TABLE} (
-    id                BIGSERIAL PRIMARY KEY,
-    tenant_id         VARCHAR(64)  NOT NULL,
-    product_name      VARCHAR(128) NOT NULL,
-    request_payload   JSONB        NOT NULL DEFAULT '{{}}'::jsonb,
-    response_payload  JSONB        NOT NULL DEFAULT '{{}}'::jsonb,
-    compliance_score  INT          NOT NULL DEFAULT 0,
-    compliance_passed BOOLEAN      NOT NULL DEFAULT FALSE,
-    review_status     VARCHAR(32)  NOT NULL DEFAULT '{STATUS_PENDING}',
-    created_by        VARCHAR(64),
-    created_at        TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    reviewed_by       VARCHAR(64),
-    reviewed_at       TIMESTAMPTZ,
-    review_comment    VARCHAR(512),
-    published_at      TIMESTAMPTZ
-);
-"""
-
-CREATE_MARKETING_TASK_INDEX_SQL = (
-    f"CREATE INDEX IF NOT EXISTS idx_{MARKETING_TASK_TABLE}_tenant_created "
-    f"ON {MARKETING_TASK_TABLE} (tenant_id, created_at DESC);"
-)
 
 
 async def init_marketing_task_table() -> None:
     """确保 ``t_marketing_task`` 表与索引就绪（幂等）。"""
+    # Production uses an explicitly provisioned schema and a runtime role without DDL.
+    if settings.is_production:
+        return
     conn = await psycopg.AsyncConnection.connect(settings.database_url)
     try:
         async with conn.transaction():
             await conn.execute(CREATE_MARKETING_TASK_TABLE_SQL)
             await conn.execute(CREATE_MARKETING_TASK_INDEX_SQL)
+            for statement in MARKETING_UPGRADE_SQL:
+                await conn.execute(statement)
     finally:
         await conn.close()
 
@@ -67,12 +50,15 @@ def init_marketing_task_table_sync() -> None:
         with conn.transaction():
             conn.execute(CREATE_MARKETING_TASK_TABLE_SQL)
             conn.execute(CREATE_MARKETING_TASK_INDEX_SQL)
+            for statement in MARKETING_UPGRADE_SQL:
+                conn.execute(statement)
     finally:
         conn.close()
 
 
 __all__ = [
     "MARKETING_TASK_TABLE",
+    "MARKETING_UPGRADE_SQL",
     "STATUS_APPROVED",
     "STATUS_PENDING",
     "STATUS_REJECTED",

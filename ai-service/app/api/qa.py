@@ -9,12 +9,13 @@
 
 from __future__ import annotations
 
+from app.capacity import Busy
 import logging
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from app.auth import PUBLIC_TENANT_ID, optional_principal
+from app.auth import PUBLIC_TENANT_ID, AuthError, error_response, optional_principal
 from app.ratelimit import anonymous_qa_limiter
 from app.schemas.base import ApiResponse, new_request_id
 from app.schemas.qa import AgriQARequest, AgriQAResponse
@@ -54,7 +55,10 @@ async def qa_ask(
     匿名调用仅可访问公共知识域（``global``）并按 IP 限流；已认证按令牌租户检索。
     """
     request_id = getattr(request.state, "request_id", None) or new_request_id()
-    principal = optional_principal(request)
+    try:
+        principal = await optional_principal(request)
+    except AuthError as exc:
+        return error_response(exc, request_id)
     if principal is None:
         client_ip = request.client.host if request.client else "unknown"
         allowed, _remaining = anonymous_qa_limiter.allow(f"qa:{client_ip}")
@@ -70,15 +74,15 @@ async def qa_ask(
         result = await _get_service().answer_question(
             payload, tenant_id=effective_tenant
         )
+    except (Busy,TimeoutError) as exc:
+        status = 503 if isinstance(exc,Busy) else 504
+        payload = ApiResponse.fail(code="A5001",message="服务繁忙或超时，请稍后核对状态",request_id=request_id)
+        return JSONResponse(status_code=status,content=payload.model_dump(mode="json"))
     except Exception as exc:  # noqa: BLE001 - 统一异常处理，返回标准错误包裹
-        logger.exception(
-            "农技问答处理失败 tenant=%s question=%.80s",
-            effective_tenant,
-            payload.question,
-        )
+        logger.error("qa_failed request_id=%s type=%s", request_id, type(exc).__name__)
         error_payload = ApiResponse.fail(
             code="A5001",
-            message=f"农技问答服务暂时不可用：{exc}",
+            message="农技问答服务暂时不可用",
             request_id=request_id,
         )
         return JSONResponse(

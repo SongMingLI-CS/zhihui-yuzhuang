@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import logging
+from app.capacity import RequestLimits
+from fastapi.exceptions import RequestValidationError
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -20,14 +22,19 @@ from app.api.knowledge import router as knowledge_router
 from app.api.marketing import router as marketing_router
 from app.api.qa import router as qa_router
 from app.config import get_settings
+from app.db.init_tables import init_knowledge_chunk_table
+from app.db.marketing_tables import init_marketing_task_table
 from app.db.session import close_pool, open_pool
-from app.schemas.base import ApiResponse, new_request_id
+from app.schemas.base import ApiResponse
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
 )
 logger = logging.getLogger(__name__)
+# Default HTTP and driver messages can contain destinations, request paths or query text.
+for dependency in ("httpx","httpcore","openai","psycopg","psycopg.pool","pypdf","uvicorn.access"):
+    logging.getLogger(dependency).setLevel(logging.CRITICAL+1)
 
 settings = get_settings()
 
@@ -35,13 +42,16 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动时打开连接池；关闭时优雅释放。"""
-    logger.info("ai-service 启动中 env=%s db=%s", settings.app_env, settings.database_url)
+    logger.info("startup")
     try:
         await open_pool()
+        if not settings.is_production:
+            await init_knowledge_chunk_table()
+            await init_marketing_task_table()
     except Exception as exc:  # noqa: BLE001
         # 数据库暂不可达时不阻断进程启动：/healthz 会返回 503，
         # 待数据库恢复后调用方可继续使用连接池。
-        logger.error("连接池初始化失败（服务仍可启动，healthz 将报告 503）: %s", exc)
+        logger.error("pool_unavailable type=%s", type(exc).__name__)
     yield
     await close_pool()
     logger.info("ai-service 已停止")
@@ -58,19 +68,21 @@ app = FastAPI(
 )
 
 
-@app.middleware("http")
-async def request_id_middleware(request: Request, call_next):
-    """生成 / 透传链路 ID，写入 body 的 requestId 并回写 X-Request-Id 响应头。"""
-    request_id = request.headers.get("X-Request-Id") or new_request_id()
-    request.state.request_id = request_id
-    response = await call_next(request)
-    response.headers.setdefault("X-Request-Id", request_id)
-    return response
+app.add_middleware(RequestLimits, prefix=settings.api_prefix)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    payload = ApiResponse.fail(
+        code="A1001", message="请求参数不符合要求", request_id=request.state.request_id,
+    )
+    return JSONResponse(status_code=422, content=payload.model_dump(mode="json"))
 
 
 @app.get("/", summary="服务信息", include_in_schema=False)
-async def root() -> JSONResponse:
+async def root(request: Request) -> JSONResponse:
     payload = ApiResponse.ok(
+        request_id=request.state.request_id,
         data={
             "service": settings.app_name,
             "version": __version__,

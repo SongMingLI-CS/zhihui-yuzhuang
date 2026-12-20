@@ -22,11 +22,14 @@
 
 from __future__ import annotations
 
+from app.capacity import embedding_workers
+import math
 import logging
 from typing import Any, Dict, List, Optional
 
 from app.config import Settings, get_settings
 from app.db.init_tables import KNOWLEDGE_CHUNK_TABLE
+from app.rag.visibility import VISIBLE_CHUNK
 from app.db.session import Vector, connection
 from app.rag.embedder import Embedder, build_embedder
 from app.rag.keyword_retriever import KeywordRetriever
@@ -84,7 +87,7 @@ class KnowledgeRetriever:
         min_score = float(min_score)
 
         # a. 查询文本 -> 查询向量（Embedder 输出 pgvector.Vector，可直接作 SQL 参数）
-        vectors = self.embedder.embed_texts([query_text])
+        vectors = await embedding_workers.run(self.embedder.embed_texts, [query_text],timeout=14)
         query_vec: Vector = vectors[0]
 
         # b. 构造 SQL（余弦距离 -> 相似度 score）
@@ -99,13 +102,7 @@ class KnowledgeRetriever:
                     await cur.execute(sql, params)
                     rows = await cur.fetchall()
         except Exception:  # noqa: BLE001 - 检索失败向上抛由编排层统一降级
-            logger.exception(
-                "向量检索失败 tenant=%s category=%s top_k=%d min_score=%.2f",
-                tenant_id,
-                category,
-                top_k,
-                min_score,
-            )
+            logger.error("vector_retrieval_failed")
             raise
 
         # c/d. 内存中：score 裁剪到 0~1 -> 过滤 >= min_score -> 截取 top_k
@@ -117,7 +114,11 @@ class KnowledgeRetriever:
             hits.append(
                 {
                     "id": row.get("id"),
-                    "tenant_id": row.get("tenant_id") or tenant_id,
+                    "tenant_id": row["tenant_id"],
+                    "version": int(row["version"]),
+                    "content_sha256": row["content_sha256"],
+                "valid_from": row.get("valid_from"),
+                "valid_until": row.get("valid_until"),
                     "doc_title": row.get("doc_title"),
                     "page_number": row.get("page_number"),
                     "category": row.get("category"),
@@ -128,15 +129,7 @@ class KnowledgeRetriever:
             if len(hits) >= top_k:
                 break
 
-        logger.info(
-            "向量检索完成 tenant=%s category=%s 命中=%d/%d (top_k=%d min_score=%.2f)",
-            tenant_id,
-            category or GENERAL_CATEGORY,
-            len(hits),
-            len(rows),
-            top_k,
-            min_score,
-        )
+        logger.info("vector_candidates hits=%d fetched=%d limit=%d",len(hits),len(rows),top_k)
         return hits
 
     # ------------------------------------------------------------ 双路召回融合
@@ -183,7 +176,7 @@ class KnowledgeRetriever:
 
         返回 ``(sql, params)``；``q_vec`` / ``prefetch`` 由调用方补充。
         """
-        where = ["(tenant_id = %(tenant_id)s OR tenant_id = 'global')"]
+        where = [VISIBLE_CHUNK, "embedding IS NOT NULL"]
         params: Dict[str, Any] = {"tenant_id": tenant_id or "global"}
 
         if category and str(category).strip().upper() != GENERAL_CATEGORY:
@@ -192,14 +185,16 @@ class KnowledgeRetriever:
 
         where_sql = " AND ".join(where)
         sql = f"""
-SELECT id,
+SELECT c.metadata->>'version' AS version, c.metadata->>'contentSha256' AS content_sha256,
+       c.metadata->>'validFrom' AS valid_from, c.metadata->>'validUntil' AS valid_until,
+                   id,
        tenant_id,
        doc_title,
        page_number,
        category,
        chunk_text,
        (1 - (embedding <=> %(q_vec)s::vector)) AS score
-FROM {KNOWLEDGE_CHUNK_TABLE}
+FROM {KNOWLEDGE_CHUNK_TABLE} AS c
 WHERE {where_sql}
 ORDER BY embedding <=> %(q_vec)s::vector ASC
 LIMIT %(prefetch)s
@@ -215,7 +210,7 @@ LIMIT %(prefetch)s
             value = float(score)
         except (TypeError, ValueError):
             return 0.0
-        if value < 0.0:
+        if not math.isfinite(value) or value < 0.0:
             return 0.0
         if value > 1.0:
             return 1.0
@@ -246,6 +241,7 @@ def reciprocal_rank_fusion(
     """
     fused: Dict[Any, Dict[str, Any]] = {}
     for lst in result_lists:
+        seen=set()
         for rank, hit in enumerate(lst):
             cid = hit.get("id")
             if cid is None:
@@ -253,5 +249,11 @@ def reciprocal_rank_fusion(
             if cid not in fused:
                 fused[cid] = dict(hit)
                 fused[cid]["rrf"] = 0.0
-            fused[cid]["rrf"] = fused[cid]["rrf"] + 1.0 / (k + rank + 1)
+            if any(fused[cid].get(field)!=hit.get(field) for field in
+                    ("tenant_id","doc_title","version","content_sha256","chunk_text","page_number",
+                     "category","valid_from","valid_until")):
+                raise ValueError("同一资料切片的来源不一致")
+            if cid not in seen:
+                fused[cid]["rrf"] += 1.0 / (k + rank + 1)
+                seen.add(cid)
     return sorted(fused.values(), key=lambda h: float(h["rrf"]), reverse=True)

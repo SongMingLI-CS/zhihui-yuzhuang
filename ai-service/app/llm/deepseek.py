@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+from app.capacity import before_call,after_call,chat_capacity,Busy
 from typing import List, Optional
 
 from openai import (
@@ -80,9 +81,9 @@ class DeepSeekChatClient:
                 api_key=effective_key,
                 base_url=effective_base_url,
                 timeout=self.timeout,
-                max_retries=1,
+                max_retries=0,
             )
-            logger.info("DeepSeek Chat 就绪 base_url=%s model=%s", effective_base_url, self.model)
+            logger.info("chat_client_configured")
 
     async def achat(
         self,
@@ -102,26 +103,31 @@ class DeepSeekChatClient:
                 "未配置 DEEPSEEK_API_KEY，大模型服务不可用（请配置后重试）"
             )
 
-        effective_timeout = timeout or self.timeout
+        effective_timeout = min(timeout or self.timeout, 40.0)
         try:
-            response = await self._client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=self.temperature if temperature is None else float(temperature),
-                max_tokens=self.max_tokens if max_tokens is None else int(max_tokens),
-                timeout=effective_timeout,
-            )
-        except APITimeoutError as exc:
-            logger.warning("DeepSeek 调用超时（%.1fs）: %s", effective_timeout, exc)
+            async with chat_capacity.hold(effective_timeout):
+                before_call("chat")
+                response = await self._client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    temperature=self.temperature if temperature is None else float(temperature),
+                    max_tokens=self.max_tokens if max_tokens is None else int(max_tokens),
+                    timeout=effective_timeout,
+                )
+                after_call("chat",response)
+        except Busy:
+            raise
+        except (APITimeoutError,TimeoutError) as exc:
+            logger.warning("chat_timeout type=%s", type(exc).__name__)
             raise LLMTimeoutError(
                 f"DeepSeek 调用超时（>{effective_timeout:.0f}s），请稍后重试"
             ) from exc
         except (APIConnectionError, APIStatusError) as exc:
-            logger.warning("DeepSeek 调用异常: %s", exc)
-            raise LLMServiceError(f"DeepSeek 调用失败：{exc}") from exc
+            logger.warning("chat_failed type=%s", type(exc).__name__)
+            raise LLMServiceError("DeepSeek 调用失败") from exc
         except Exception as exc:  # noqa: BLE001 - 兜底捕获未知 SDK 异常
-            logger.exception("DeepSeek 未知异常: %s", exc)
-            raise LLMServiceError(f"DeepSeek 调用失败：{exc}") from exc
+            logger.error("chat_unexpected_error type=%s", type(exc).__name__)
+            raise LLMServiceError("DeepSeek 调用失败") from exc
 
         try:
             content = response.choices[0].message.content or ""

@@ -47,7 +47,7 @@ class KnowledgeUploadResponse(BaseModel):
     tenantId: str
     category: str
     chunks: int
-    embeddingMode: str = Field(description="Real / Mock / Unavailable")
+    embeddingMode: Literal["REAL", "MOCK", "UNAVAILABLE"]
     version: int = Field(default=1, description="本次入库后的版本号")
     pages: int = Field(default=1, description="解析页数")
     fileSize: int = Field(default=0, description="原始文件字节数")
@@ -57,33 +57,46 @@ class KnowledgeUploadResponse(BaseModel):
     )
 
 
-class KnowledgeDeleteRequest(BaseModel):
-    """删除文档请求（仅删除该租户自身文档；global 共享文档需显式 tenantId=global）。"""
+class KnowledgeRevision(BaseModel):
+    """按租户、文档、版本与摘要定位同一份材料。"""
 
     tenantId: str = Field(min_length=1, max_length=64)
     title: str = Field(min_length=1, max_length=255)
+    version: int = Field(ge=1, strict=True)
+    contentSha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
-class KnowledgeDeleteResponse(BaseModel):
-    """删除文档结果（已删除的切片行数）。"""
 
+class KnowledgeDeleteRequest(KnowledgeRevision):
+    """只能删除调用方已确认的那份材料。"""
+
+
+class KnowledgeDeleteResponse(KnowledgeRevision):
     deleted: int
 
 
-class KnowledgeReviewRequest(BaseModel):
+class KnowledgePreviewChunk(BaseModel):
+    page: int | None
+    text: str
+
+
+class KnowledgePreview(KnowledgeRevision):
+    category: str
+    validFrom: str | None = None
+    validUntil: str | None = None
+    chunks: list[KnowledgePreviewChunk]
+
+
+class KnowledgeReviewRequest(KnowledgeRevision):
     """文档审核请求（APPROVED 通过 / REJECTED 驳回）。"""
 
-    tenantId: str = Field(min_length=1, max_length=64)
-    title: str = Field(min_length=1, max_length=255)
     status: Literal["APPROVED", "REJECTED"] = Field(description="审核结论")
     comment: str = Field(default="", max_length=500, description="审核意见（可选）")
 
 
-class KnowledgeReviewResponse(BaseModel):
+class KnowledgeReviewResponse(KnowledgeRevision):
     """审核结果。"""
 
-    title: str
-    tenantId: str
     reviewStatus: ReviewStatus
     reviewedBy: str
     reviewedAt: str

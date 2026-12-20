@@ -65,10 +65,13 @@ async def _ensure_pgvector_extension() -> None:
 
     放在 pool.open() 之前执行，避免多连接并发 ``CREATE EXTENSION`` 触发唯一约束冲突。
     """
+    if settings.is_production:
+        return
     conn = await psycopg.AsyncConnection.connect(
-        conninfo=settings.database_url, autocommit=True
+        conninfo=settings.database_url, autocommit=True, connect_timeout=5, options="-c statement_timeout=8000 -c lock_timeout=3000"
     )
     try:
+        await conn.execute("SELECT security_revision FROM v_active_session WHERE FALSE")
         await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
     finally:
         await conn.close()
@@ -76,8 +79,11 @@ async def _ensure_pgvector_extension() -> None:
 
 def _ensure_pgvector_extension_sync() -> None:
     """同步版本的一次性 vector 扩展创建。"""
-    conn = psycopg.connect(settings.database_url, autocommit=True)
+    if settings.is_production:
+        return
+    conn = psycopg.connect(settings.database_url, autocommit=True, connect_timeout=5, options="-c statement_timeout=8000 -c lock_timeout=3000")
     try:
+        conn.execute("SELECT security_revision FROM v_active_session WHERE FALSE")
         conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
     finally:
         conn.close()
@@ -104,7 +110,10 @@ pool: AsyncConnectionPool = AsyncConnectionPool(
     conninfo=settings.database_url,
     min_size=settings.db_pool_min_size,
     max_size=settings.db_pool_max_size,
-    kwargs={"row_factory": dict_row},
+    kwargs={"row_factory": dict_row,"connect_timeout":5,
+            "options":"-c statement_timeout=8000 -c lock_timeout=3000 -c idle_in_transaction_session_timeout=15000"},
+    timeout=3.0,
+    max_waiting=16,
     configure=_init_async_conn,
     open=False,
     name="yuzhuang-ai-async-pool",
@@ -114,7 +123,10 @@ sync_pool: ConnectionPool = ConnectionPool(
     conninfo=settings.database_url,
     min_size=settings.db_pool_min_size,
     max_size=settings.db_pool_max_size,
-    kwargs={"row_factory": dict_row},
+    kwargs={"row_factory": dict_row,"connect_timeout":5,
+            "options":"-c statement_timeout=8000 -c lock_timeout=3000 -c idle_in_transaction_session_timeout=15000"},
+    timeout=3.0,
+    max_waiting=16,
     configure=_init_sync_conn,
     open=False,
     name="yuzhuang-ai-sync-pool",
@@ -130,7 +142,7 @@ _sync_opened = False
 async def open_pool(timeout: float | None = None) -> None:
     """启动异步连接池并等待最小连接就绪；DB 不可达时抛出异常。
 
-    打开连接池前先用独立连接创建 vector 扩展（幂等），避免连接池
+    非生产环境打开连接池前先用独立连接创建 vector 扩展（幂等），避免连接池
     ``min_size>=2`` 的多连接并发 CREATE 冲突。
     """
     global _async_opened
@@ -181,7 +193,7 @@ def close_sync_pool() -> None:
 @asynccontextmanager
 async def connection(timeout: float | None = None) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
     """从异步连接池借出一条连接（用完自动归还 / 回滚）。"""
-    async with pool.connection(timeout=timeout or settings.db_connect_timeout) as conn:
+    async with pool.connection(timeout=min(3.0,timeout or settings.db_connect_timeout)) as conn:
         yield conn
 
 
