@@ -1,14 +1,14 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { Bot, FileSearch, Quote, Send, ShieldCheck, Sparkles, X } from 'lucide-react';
-import { cn } from '@/lib/cn';
-import { askAgriStreaming, toApiError } from '@/lib/http';
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Bot, Send, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { askAgri } from '@/lib/http';
+import { getCurrentUser } from '@/lib/auth';
+import { presentQa, qaFailure, type QaView } from '@/lib/qaEvidence';
 import { AGRI_QUICK_QUESTIONS } from '@/lib/demo';
-import { newDemoRequestId } from '@/lib/format';
-import { getTenant } from '@/lib/tenant';
-import type { AgriCategory, AgriQAResponse, Citation } from '@/lib/types';
+import type { AgriCategory } from '@/lib/types';
 import { Badge } from '@/components/ui/Badge';
+import { QaReply } from './QaReply';
 
 interface QaDrawerProps {
   open: boolean;
@@ -17,19 +17,9 @@ interface QaDrawerProps {
   initialQuestion?: string | null;
 }
 
-type Role = 'user' | 'assistant';
-
-interface QaMessage {
-  id: number;
-  role: Role;
-  content: string;
-  error?: boolean;
-  category?: AgriCategory;
-  citations?: Citation[];
-  disclaimer?: string | null;
-  mode?: AgriQAResponse['mode'];
-  requestId?: string;
-}
+type QaMessage =
+  | { id: number; role: 'user'; content: string; category: AgriCategory }
+  | { id: number; role: 'assistant'; reply: QaView };
 
 const CATEGORY_LABELS: Record<AgriCategory, string> = {
   DISEASE_PEST: '病虫害',
@@ -52,36 +42,11 @@ function inferCategory(q: string): AgriCategory {
   return 'GENERAL';
 }
 
-/** 检索阶段状态提示（防幻觉链路：切片召回 → Top-K 排序 → 生成） */
-function RetrievalHint({ pending }: { pending: boolean }) {
-  const steps = ['切片召回', 'Top-K 排序', 'LLM 生成'];
-  return (
-    <div className="space-y-1.5 rounded-xl border border-brand-100 bg-brand-50/60 px-4 py-3">
-      {steps.map((s, i) => (
-        <div key={s} className="flex items-center gap-2 text-xs text-brand-700">
-          {pending && i === 0 ? (
-            <span className="h-3 w-3 animate-spin rounded-full border-2 border-brand-200 border-t-brand-600" />
-          ) : (
-            <span
-              className={cn(
-                'h-1.5 w-1.5 rounded-full',
-                pending ? 'bg-brand-200' : 'bg-brand-400',
-              )}
-            />
-          )}
-          <span className={cn(!pending && i === 0 && 'font-semibold')}>{s}</span>
-          {pending && i === 0 && <span className="animate-blink text-[10px]">检索中…</span>}
-        </div>
-      ))}
-    </div>
-  );
-}
-
 export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
   const [input, setInput] = useState('');
   const [pending, setPending] = useState(false);
   const [msgs, setMsgs] = useState<QaMessage[]>([]);
-  const [started, setStarted] = useState(false);
+  const generation = useRef(0);
 
   const sessionRef = useRef<string>(`${Date.now().toString(36)}`);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -96,7 +61,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
       sessionRef.current = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       setMsgs([]);
       setPending(false);
-      setStarted(false);
+      pendingRef.current = false;
       if (initialQuestion) {
         setInput(initialQuestion);
       } else {
@@ -110,6 +75,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
       };
       document.addEventListener('keydown', onKeyDown);
       return () => {
+        generation.current += 1;
         window.clearTimeout(timer);
         document.body.style.overflow = previousOverflow;
         document.removeEventListener('keydown', onKeyDown);
@@ -119,54 +85,40 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  useEffect(() => {
-    pendingRef.current = pending;
-  }, [pending]);
-
   // 新消息自动滚到底部
   useEffect(() => {
     const el = bodyRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [msgs, pending, open]);
 
-  const tenant = useMemo(() => getTenant(), []);
-
   const ask = async (raw?: string) => {
     const text = (raw ?? input).trim();
     if (!text || pendingRef.current) return;
-    setInput('');
+    const current = generation.current;
     const category = inferCategory(text);
-    const requestId = newDemoRequestId('qa');
-
-    setMsgs((prev) => [
-      ...prev,
-      { id: nextMsgId(), role: 'user', content: text, category },
-    ]);
-    setStarted(true);
+    const userId = nextMsgId();
+    setInput('');
+    setMsgs((prev) => [...prev, { id: userId, role: 'user', content: text, category }]);
+    pendingRef.current = true;
     setPending(true);
-    const assistantId = nextMsgId();
-    setMsgs((prev) => [...prev, { id: assistantId, role: 'assistant', content: '', citations: [], requestId }]);
 
+    let reply: QaView;
     try {
-      const data = await askAgriStreaming({
-        question: text,
-        category,
-        sessionId: sessionRef.current,
-      }, {
-        onToken: (token) => setMsgs((prev) => prev.map((msg) => msg.id === assistantId ? { ...msg, content: msg.content + token } : msg)),
-        onCitations: (citations) => setMsgs((prev) => prev.map((msg) => msg.id === assistantId ? { ...msg, citations } : msg)),
-      });
-      setMsgs((prev) => prev.map((msg) => msg.id === assistantId ? { ...msg, citations: data.citations ?? [], disclaimer: data.disclaimer, mode: data.mode } : msg));
-    } catch (err) {
-      const e = toApiError(err);
-      setMsgs((prev) => prev.map((msg) => msg.id === assistantId ? { ...msg, content: `${e.message}（${e.code}）`, error: true } : msg));
-    } finally {
-      setPending(false);
+      const data = await askAgri({ question: text, category, sessionId: sessionRef.current });
+      reply = presentQa(data, getCurrentUser()?.tenantId);
+    } catch (error) {
+      reply = qaFailure(error);
     }
+    // A late response cannot append to or unlock a newly opened drawer.
+    if (current !== generation.current) return;
+    const id = nextMsgId();
+    setMsgs((prev) => [...prev, { id, role: 'assistant', reply }]);
+    pendingRef.current = false;
+    setPending(false);
   };
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void ask();
     }
@@ -192,7 +144,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
               <Badge tone="violet">沙盒</Badge>
             </h3>
             <p className="mt-0.5 text-xs text-slate-600">
-              先检索已审核资料，再按可用依据生成或展示原文
+              每次独立检索已审核资料，按句核对原文
             </p>
           </div>
           <button
@@ -208,12 +160,12 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
         {/* 提示条 */}
         <div className="flex items-center gap-2 border-b border-slate-100 bg-slate-50 px-5 py-2 text-xs leading-5 text-slate-700">
           <ShieldCheck size={15} className="shrink-0 text-brand-700" />
-          在租户“{tenant.name}”可见范围及公共资料中检索。检索分仅用于排序，请结合原文核对。
+          只显示当前账号有权查看的资料。未确认账号时仅显示公共资料。
         </div>
 
         {/* 消息区 */}
-        <div ref={bodyRef} className="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {!started && (
+        <div ref={bodyRef} aria-busy={pending} className="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          {msgs.length === 0 && (
             <div className="space-y-3">
               <p className="text-xs text-slate-600">试试快捷问题，或在下方输入农技问题。</p>
               <div className="flex flex-wrap gap-2">
@@ -234,7 +186,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
           {msgs.map((m) =>
             m.role === 'user' ? (
               <div key={m.id} className="flex justify-end gap-2">
-                <div className="max-w-[85%]">
+                <div className="min-w-0 max-w-[85%] [overflow-wrap:anywhere]">
                   {m.category && (
                     <p className="mb-1 text-right text-[10px] text-slate-600">
                       分类：{CATEGORY_LABELS[m.category]}
@@ -250,63 +202,8 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
                 <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-violet-50 text-violet-600">
                   <Sparkles size={14} />
                 </span>
-                <div className="min-w-0 max-w-[92%] flex-1 space-y-2">
-                  {m.error ? (
-                    <div className="rounded-2xl rounded-tl-md border border-red-100 bg-red-50 px-4 py-3 text-sm leading-6 text-red-600">
-                      {m.content}
-                    </div>
-                  ) : (
-                    <>
-                      <div className="whitespace-pre-wrap rounded-2xl rounded-tl-md border border-slate-100 bg-white px-4 py-3 text-sm leading-6 text-slate-700 shadow-sm">
-                        {m.content}
-                      </div>
-
-                        {m.mode && <p className="text-xs text-slate-600">
-                          {m.mode === 'generated' ? 'AI 选取原句，请核对出处' : m.mode === 'evidence_only' ? '仅展示检索资料' : '缺少可用依据'}
-                        </p>}
-                        {m.citations && m.citations.length > 0 && (
-                        <div>
-                          <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                            <FileSearch size={12} />
-                            引用溯源 · Top-{m.citations.length}
-                          </p>
-                          <ul className="space-y-2">
-                            {m.citations.map((c, i) => (
-                              <li
-                                key={`${c.docTitle}-${i}`}
-                                className="rounded-xl border border-slate-200 bg-slate-50/60 p-3"
-                              >
-                                <div className="mb-1 flex flex-wrap items-center gap-2">
-                                  <span className="text-xs font-semibold text-slate-700">
-                                      [{i + 1}] {c.docTitle} · v{c.version} · {c.tenantId === 'global' ? '公共库' : '本租户'}
-                                  </span>
-                                  <Badge tone="slate">
-                                    检索分 {Number.isFinite(c.similarityScore) ? c.similarityScore.toFixed(4) : '—'}
-                                  </Badge>
-                                  {c.pageNumber != null && (
-                                    <span className="text-[10px] text-slate-600">P{c.pageNumber}</span>
-                                  )}
-                                </div>
-                                <details className="text-xs leading-5 text-slate-600">
-                                  <summary className="cursor-pointer"><Quote size={11} className="mr-1 inline" />展开依据 {i + 1} 的原文</summary>
-                                  {c.validUntil && <p>有效期 {c.validFrom} 至 {c.validUntil}</p>}
-                                  <p className="whitespace-pre-wrap break-words">{c.chunkText}</p>
-                                  <p className="break-all text-slate-600">SHA-256 {c.contentSha256}</p>
-                                </details>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-
-                      {m.disclaimer && (
-                        <p className="text-[11px] italic leading-5 text-slate-600">{m.disclaimer}</p>
-                      )}
-                      {m.requestId && (
-                        <p className="num text-right text-[10px] text-slate-600">trace: {m.requestId}</p>
-                      )}
-                    </>
-                  )}
+                <div className="min-w-0 flex-1">
+                  <QaReply reply={m.reply} />
                 </div>
               </div>
             ),
@@ -317,9 +214,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
               <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-violet-50 text-violet-600">
                 <Sparkles size={14} />
               </span>
-              <div className="w-[240px]">
-                <RetrievalHint pending />
-              </div>
+              <p role="status" className="py-1 text-sm text-slate-600">正在查阅资料，请稍候…</p>
             </div>
           )}
         </div>
@@ -333,9 +228,10 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={onKeyDown}
               rows={2}
+              maxLength={500}
               aria-label="农技问题"
               placeholder="输入农技问题，如：冬小麦纹枯病如何防治？"
-              className="scrollbar-thin min-h-[52px] flex-1 resize-none rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-700 outline-none transition placeholder:text-slate-600 focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
+              className="scrollbar-thin min-h-[52px] min-w-0 flex-1 resize-none rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-700 outline-none transition placeholder:text-slate-600 focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
             />
             <button
               type="button"
