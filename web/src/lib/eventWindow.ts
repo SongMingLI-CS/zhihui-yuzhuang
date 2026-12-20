@@ -1,5 +1,27 @@
 import type { EventItem } from './types';
 
+const statuses = new Set(['PENDING', 'PUBLISHED', 'PROCESSED', 'FAILED']);
+
+/** SSE and poll responses enter the same rendering boundary. */
+export function isEventItem(value: unknown): value is EventItem {
+  if (!value || typeof value !== 'object') return false;
+  const row = value as Partial<EventItem>;
+  return typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0
+    && typeof row.status === 'string' && statuses.has(row.status)
+    && typeof row.summary === 'string' && row.summary.trim().length > 0
+    && typeof row.tenantId === 'string' && row.tenantId.trim().length > 0
+    && typeof row.eventType === 'string' && typeof row.aggregateId === 'string'
+    && (row.createdAt === null || typeof row.createdAt === 'string');
+}
+
+export function readEventSnapshot(value: unknown): EventItem[] {
+  if (!Array.isArray(value) || !value.every(isEventItem)
+      || new Set(value.map(row => row.id)).size !== value.length) {
+    throw new Error('业务事件数据格式异常，请刷新重试');
+  }
+  return value;
+}
+
 /** A snapshot is authoritative even when empty. SSE frames replace matching ids. */
 export function eventWindow(
   previous: readonly EventItem[],
@@ -8,7 +30,7 @@ export function eventWindow(
 ): EventItem[] {
   const rows = new Map<number, EventItem>();
   for (const row of snapshot ? incoming : [...previous, ...incoming]) {
-    if (Number.isSafeInteger(row?.id) && row.id > 0 && rows.get(row.id)?.status !== 'PROCESSED') {
+    if (isEventItem(row) && rows.get(row.id)?.status !== 'PROCESSED') {
       rows.set(row.id, row);
     }
   }

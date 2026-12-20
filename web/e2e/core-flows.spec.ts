@@ -153,3 +153,32 @@ test('验证受保护的工作台、检索对话框与 H5 有效页面无严重�
   expect.soft(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'H5').toBe(true);
   await checkAccess(page);
 });
+
+test('事件窗口区分空数据、格式异常、迟交和最新状态', async ({ page }) => {
+  const event = (id: number, status: string) => ({
+    id, status, tenantId, summary: '合成订单事件 ' + id, aggregateId: 'ORD-' + id,
+    eventType: 'ORDER_CREATED', createdAt: '2026-01-02T00:00:00',
+  });
+  let snapshot: unknown = [{ ...event(12, 'PUBLISHED'), createdAt: 123 }];
+  await page.route('**/api/v1/events/recent*', route => reply(snapshot)(route));
+  await page.goto('/b/dashboard');
+  const feed = page.getByRole('region', { name: '业务事件流' });
+  const refresh = feed.getByRole('button', { name: '刷新业务事件' });
+  await expect(feed.getByRole('alert')).toContainText('业务事件数据格式异常');
+  await expect(feed.getByText(/暂无业务事件/)).toHaveCount(0);
+  snapshot = [event(9, 'FAILED'), event(12, 'PENDING')];
+  await refresh.click();
+  await expect(feed.getByRole('listitem').first()).toContainText('合成订单事件 12');
+  await expect(feed.getByRole('listitem').first()).toContainText('待投递');
+  await expect(feed.getByRole('alert')).toHaveCount(0);
+  snapshot = [event(11, 'PUBLISHED'), event(12, 'PROCESSED')];
+  await refresh.click();
+  await expect(feed.getByRole('listitem').first()).toContainText('已消费');
+  await expect(feed.getByRole('listitem').last()).toContainText('合成订单事件 11');
+  await expect(feed.getByText('合成订单事件 9')).toHaveCount(0);
+  await checkAccess(page);
+  snapshot = [];
+  await refresh.click();
+  await expect(feed.getByText(/暂无业务事件/)).toBeVisible();
+  await expect(feed.getByRole('listitem')).toHaveCount(0);
+});

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Radio, RefreshCw, Wifi, WifiOff } from 'lucide-react';
 import { EVENT_STREAM_URL, fetchRecentEvents, toApiError } from '@/lib/http';
 import type { EventItem } from '@/lib/types';
-import { eventWindow, EventReconciler } from '@/lib/eventWindow';
+import { eventWindow, EventReconciler, isEventItem, readEventSnapshot } from '@/lib/eventWindow';
 
 /**
  * 真实业务事件流（阶段 D：替换客户端模拟流水）。
@@ -17,10 +17,10 @@ import { eventWindow, EventReconciler } from '@/lib/eventWindow';
  * 前端不做任何数据范围判断。
  */
 const STATUS_META: Record<string, { label: string; cls: string }> = {
-  PENDING: { label: '待投递', cls: 'text-amber-500' },
-  PUBLISHED: { label: '已投递', cls: 'text-emerald-600' },
-  PROCESSED: { label: '已消费', cls: 'text-slate-400' },
-  FAILED: { label: '投递失败', cls: 'text-red-500' },
+  PENDING: { label: '待投递', cls: 'text-amber-800' },
+  PUBLISHED: { label: '已投递', cls: 'text-emerald-800' },
+  PROCESSED: { label: '已消费', cls: 'text-slate-600' },
+  FAILED: { label: '投递失败', cls: 'text-red-800' },
 };
 
 const MAX_ROWS = 60;
@@ -28,6 +28,7 @@ const MAX_ROWS = 60;
 export function LiveEventFeed() {
   const [events, setEvents] = useState<EventItem[]>([]);
   const [connected, setConnected] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feed] = useState(() => new EventReconciler());
 
@@ -35,13 +36,15 @@ export function LiveEventFeed() {
   const poll = useCallback(async () => {
     const request = feed.start();
     try {
-      const items = await fetchRecentEvents(null, MAX_ROWS);
+      const items = readEventSnapshot(await fetchRecentEvents(null, MAX_ROWS));
       const merged = feed.finish(request, items);
       if (!merged) return;
+      setConfirmed(true);
       setEvents(merged);
       setError(null);
     } catch (err) {
       if (feed.finish(request, []) === null) return;
+      setConfirmed(false);
       setEvents([]);
       setError(toApiError(err).message);
     }
@@ -59,8 +62,8 @@ export function LiveEventFeed() {
     source?.addEventListener('event', (frame) => {
       if (!active) return;
       try {
-        const item = JSON.parse((frame as MessageEvent<string>).data) as EventItem;
-        if (typeof item?.summary !== 'string' || typeof item?.status !== 'string') return;
+        const item: unknown = JSON.parse((frame as MessageEvent<string>).data);
+        if (!isEventItem(item)) return;
         feed.frame(item);
         setEvents((rows) => eventWindow(rows, [item]));
       } catch {
@@ -70,6 +73,7 @@ export function LiveEventFeed() {
     source?.addEventListener('reset', () => {
       if (!active) return;
       feed.reset();
+      setConfirmed(false);
       setEvents([]);
       void poll();
     });
@@ -77,6 +81,7 @@ export function LiveEventFeed() {
       if (!active) return;
       setConnected(false);
       feed.reset();
+      setConfirmed(false);
       setEvents([]);
       void poll();
     };
@@ -90,21 +95,22 @@ export function LiveEventFeed() {
   const recent = events.slice(0, 20);
 
   return (
-    <div className="flex h-full min-h-[220px] flex-col">
+    <section aria-label="业务事件流" className="flex h-full min-h-[220px] flex-col">
       <div className="flex items-center gap-2 border-b border-slate-100 px-3 py-2 text-[11px] text-slate-500">
         {connected ? (
           <>
             <Wifi size={12} className="text-emerald-500" />
-            <span className="text-emerald-600">SSE 已连接（真实事件）</span>
+            <span className="text-emerald-800">SSE 已连接（真实事件）</span>
           </>
         ) : (
           <>
-            <WifiOff size={12} className="text-amber-500" />
+            <WifiOff size={12} className="text-amber-800" />
             <span>SSE 未连接，使用 15s 轮询兜底</span>
           </>
         )}
         <button
           type="button"
+          aria-label="刷新业务事件"
           onClick={() => void poll()}
           className="ml-auto inline-flex h-6 items-center gap-1 rounded-md border border-slate-200 px-2 text-[10px] text-slate-600 hover:border-brand-300"
         >
@@ -112,23 +118,23 @@ export function LiveEventFeed() {
         </button>
       </div>
 
-      {error && <p className="px-3 pt-2 text-[11px] text-red-500">{error}</p>}
+      {error && <p role="alert" className="px-3 pt-2 text-[11px] text-red-800">{error}</p>}
 
-      {recent.length === 0 ? (
-        <div className="flex flex-1 items-center justify-center gap-1.5 py-8 text-[11px] text-slate-400">
+      {recent.length === 0 ? !error && (
+        <div className="flex flex-1 items-center justify-center gap-1.5 py-8 text-[11px] text-slate-600">
           <Radio size={12} />
-          暂无业务事件（下单/支付/取消后此处会出现真实事件）
+          {confirmed ? '暂无业务事件（下单/支付/取消后此处会出现真实事件）' : '正在核对业务事件…'}
         </div>
       ) : (
         <ul className="flex-1 divide-y divide-slate-100 overflow-y-auto">
           {recent.map((e) => {
-            const meta = STATUS_META[e.status] ?? { label: e.status, cls: 'text-slate-400' };
+            const meta = STATUS_META[e.status] ?? { label: e.status, cls: 'text-slate-600' };
             return (
               <li key={e.id} className="flex items-start gap-2 px-3 py-2">
                 <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-brand-400" />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[12px] text-slate-700">{e.summary}</span>
-                  <span className="mt-0.5 block text-[10px] text-slate-400">
+                  <span className="mt-0.5 block break-all text-[10px] text-slate-600">
                     #{e.id} · {e.tenantId} · {e.createdAt ? e.createdAt.replace('T', ' ').slice(0, 19) : '—'}
                   </span>
                 </span>
@@ -138,6 +144,6 @@ export function LiveEventFeed() {
           })}
         </ul>
       )}
-    </div>
+    </section>
   );
 }
