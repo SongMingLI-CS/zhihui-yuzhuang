@@ -35,24 +35,113 @@ CHECKS = {
     "missingSku": """SELECT count(*) FROM t_order_item i LEFT JOIN t_product_sku p
         ON p.id=i.sku_id WHERE p.id IS NULL""",
     "inventoryAnomalies":"SELECT count(*) FROM t_product_sku WHERE stock<0",
+    "invalidLines":"""SELECT count(*) FROM t_order_item i JOIN t_order o USING(order_no)
+        JOIN t_product_sku p ON p.id=i.sku_id
+        WHERE i.quantity<=0 OR i.subtotal<>i.unit_price*i.quantity
+           OR p.tenant_id NOT IN (o.tenant_id, 'global')""",
+    "invalidPayments":"""SELECT count(*) FROM t_order
+        WHERE num_nonnulls(paid_at,pay_channel,pay_trade_no) NOT IN (0,3)
+           OR btrim(pay_channel)='' OR btrim(pay_trade_no)=''
+           OR (paid_at IS NOT NULL AND status NOT IN ('PROCESSING','COMPLETED'))
+           OR (paid_at IS NULL AND status IN ('PROCESSING','COMPLETED'))""",
+    # Re-delivery reuses an event row. It must never create a second business event.
+    "orderEventMismatch":"""SELECT count(*) FROM t_order o LEFT JOIN (
+          SELECT tenant_id,aggregate_id,
+                 count(*) FILTER (WHERE event_type='ORDER_CREATED') AS created,
+                 count(*) FILTER (WHERE event_type='ORDER_PAID') AS paid,
+                 count(*) FILTER (WHERE event_type='ORDER_CANCELLED') AS cancelled
+            FROM t_outbox_event WHERE aggregate_type='ORDER' GROUP BY tenant_id,aggregate_id
+        ) e ON e.tenant_id=o.tenant_id AND e.aggregate_id=o.order_no
+        WHERE e.created IS DISTINCT FROM 1 OR e.paid<>(o.paid_at IS NOT NULL)::int
+           OR e.cancelled<>(o.status='CANCELLED')::int
+           OR (o.status='CANCELLED')<>(o.cancelled_at IS NOT NULL)""",
+    # Verify effective access, without copying names, passwords or bearer material.
+    "sessionMismatch":"""WITH expected AS (
+            SELECT u.id,u.tenant_id,u.role,u.security_revision,u.must_change_password
+            FROM t_user u JOIN t_tenant t ON t.tenant_id=u.tenant_id
+            WHERE u.status='ACTIVE' AND t.status='ACTIVE'
+        ), actual AS (
+            SELECT user_id,tenant_id,role,security_revision,must_change_password FROM v_active_session
+        ) SELECT count(*) FROM (
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+            UNION ALL (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+        ) drift""",
     "migration":"SELECT version,type,checksum,success FROM flyway_schema_history WHERE version IS NOT NULL ORDER BY installed_rank",
 }
 # Sorted internal identifiers and accounting values only. Stream straight into
 # the digest so a balanced exchange between two rows cannot hide in totals.
 LEDGERS = {
-    "orderLedger":"SELECT id, total_amount,status,fulfillment_status,paid_at,shipped_at,cancelled_at FROM t_order ORDER BY id",
+    "orderLedger":"""SELECT id,tenant_id,order_no,order_source,total_amount,status,fulfillment_status,
+        paid_at,shipped_at,cancelled_at,created_at FROM t_order ORDER BY id""",
+    "sessionLedger":"""SELECT id,tenant_id,role,status,security_revision,must_change_password,locked_until
+        FROM t_user ORDER BY id""",
+    "tenantLedger":"SELECT id,tenant_id,tenant_type,region,parent_region,status FROM t_tenant ORDER BY id",
+    "scopeLedger":"SELECT id,user_id,tenant_id,scope_type,scope_value FROM t_gov_scope ORDER BY id",
     "lineLedger":"SELECT id,order_no,sku_id,quantity,unit_price,subtotal FROM t_order_item ORDER BY id",
-    "stockLedger":"SELECT id,price,stock,version,status FROM t_product_sku ORDER BY id",
-    "eventLedger":"SELECT id,aggregate_type,aggregate_id,event_type,status,retry_count FROM t_outbox_event ORDER BY id",
+    "stockLedger":"SELECT id,tenant_id,sku_code,price,stock,version,status FROM t_product_sku ORDER BY id",
+    "eventLedger":"""SELECT id,tenant_id,aggregate_type,aggregate_id,event_type,payload,status,retry_count,
+        created_at,claimed_at,lease_until,instance_id FROM t_outbox_event ORDER BY id""",
 }
 DELIVERY_V8 = {
     "eventLedger":"""SELECT id,tenant_id,aggregate_type,aggregate_id,event_type,payload,status,retry_count,
-                  delivery_generation,stream_id,published_at,next_attempt_at FROM t_outbox_event ORDER BY id""",
+                  created_at,claimed_at,lease_until,instance_id,delivery_generation,stream_id,
+                  published_at,next_attempt_at FROM t_outbox_event ORDER BY id""",
     "inboxLedger":"SELECT * FROM t_event_inbox ORDER BY subscriber,event_id",
     "quarantineLedger":"SELECT * FROM t_event_quarantine ORDER BY stream_name,subscriber,record_id",
     "redriveLedger":"SELECT * FROM t_event_redrive ORDER BY event_id,delivery_generation",
 }
-ANOMALIES = ("unmatchedLines","amountMismatch","orphanEvents","missingSku","inventoryAnomalies")
+ANOMALIES = ("unmatchedLines","amountMismatch","orphanEvents","missingSku","inventoryAnomalies",
+             "invalidLines","invalidPayments","orderEventMismatch","sessionMismatch")
+
+
+def history_version(rows):
+    if not isinstance(rows, list) or len(rows) not in (7, 8, 9, 10):
+        raise ValueError("migration or reconciliation requires review")
+    for number, row in enumerate(rows, 1):
+        if (not isinstance(row, list) or len(row) != 4 or row[:2] != [str(number), "SQL"]
+                or type(row[2]) is not int or row[3] is not True):
+            raise ValueError("migration or reconciliation requires review")
+    return len(rows)
+
+
+def require_snapshot(snapshot_data):
+    """Reject incomplete and older reconciliation profiles before creating a database."""
+    if not isinstance(snapshot_data, dict) or not CHECKS.keys() <= snapshot_data.keys():
+        raise ValueError("incomplete reconciliation profile")
+    version = history_version(snapshot_data["migration"])
+    names = set(LEDGERS)
+    if version >= 8:
+        names.update(DELIVERY_V8)
+        if type(snapshot_data.get("unverifiedDeliveries")) is not int or snapshot_data["unverifiedDeliveries"] < 0:
+            raise ValueError("incomplete reconciliation profile")
+    names.add("deadlineLedger" if version >= 9 else "paymentLedger")
+    if version == 10:
+        names.add("revocationLedger")
+    for key in names:
+        value = snapshot_data.get(key)
+        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+            raise ValueError("incomplete reconciliation profile")
+    if any(snapshot_data[key] != [[0]] for key in ANOMALIES):
+        raise ValueError("migration or reconciliation requires review")
+
+
+def delivery_review(db):
+    # This subscriber commits its receipt and the PROCESSED state in one SQL transaction.
+    # A historical processed flag without a verified receipt remains a manual review.
+    if db.execute("""SELECT EXISTS (
+            SELECT 1 FROM t_event_inbox i LEFT JOIN t_outbox_event e ON e.id=i.event_id
+            WHERE i.subscriber='group_order_dispatch'
+              AND (e.id IS NULL OR e.aggregate_type<>'ORDER' OR e.status<>'PROCESSED'
+                OR (i.tenant_id,i.aggregate_id,i.event_type)<>(e.tenant_id,e.aggregate_id,e.event_type)))
+        OR EXISTS (
+            SELECT 1 FROM t_event_redrive r LEFT JOIN t_outbox_event e ON e.id=r.event_id
+            WHERE e.id IS NULL OR e.tenant_id<>r.tenant_id OR r.delivery_generation>e.delivery_generation)
+        """).fetchone()[0]:
+        raise ValueError("migration or reconciliation requires review")
+    return db.execute("""SELECT count(*) FROM t_outbox_event e
+        LEFT JOIN t_event_inbox i ON i.event_id=e.id AND i.subscriber='group_order_dispatch'
+        WHERE e.aggregate_type='ORDER' AND e.status='PROCESSED'
+          AND i.result IS DISTINCT FROM 'VERIFIED'""").fetchone()[0]
 
 
 def sha(path: Path) -> str:
@@ -116,34 +205,40 @@ def client(args, program, *flags):
 
 def snapshot(db):
     result={key:[list(x) for x in db.execute(sql).fetchall()] for key,sql in CHECKS.items()}
-    history=[(x[0],x[1],x[3]) for x in result["migration"]]
-    if (len(history) not in (7,8,9,10) or history!=[(str(i),"SQL",True) for i in range(1,len(history)+1)]
-            or any(result[key]!=[[0]] for key in ANOMALIES)):
+    version = history_version(result["migration"])
+    if any(result[key]!=[[0]] for key in ANOMALIES):
         raise ValueError("migration or reconciliation requires review")
-    db.execute("SELECT security_revision FROM v_active_session WHERE FALSE")
     ledgers=dict(LEDGERS)
-    if len(history)>=8:
+    if version>=8:
+        result["unverifiedDeliveries"] = delivery_review(db)
         ledgers.update(DELIVERY_V8)
     elif any(db.execute("SELECT to_regclass(%s)",("public."+table,)).fetchone()[0]
              for table in ("t_event_inbox","t_event_quarantine","t_event_redrive")):
         raise ValueError("partially applied delivery migration")
-    if len(history)>=9:
+    if version>=9:
         ledgers["deadlineLedger"] = """SELECT id,payment_expires_at_ms,close_failure_count,
             close_retry_after_ms,pay_channel,pay_trade_no FROM t_order ORDER BY id"""
         if not db.execute("""SELECT EXISTS (
                 SELECT 1 FROM pg_index i JOIN pg_class c ON i.indexrelid=c.oid
                 WHERE i.indrelid='public.t_order'::regclass AND i.indisvalid AND i.indisunique
-                AND c.relname='uk_order_channel_receipt')""").fetchone()[0]:
+                AND c.relname='uk_order_channel_receipt' AND i.indnkeyatts=3
+                AND pg_get_indexdef(i.indexrelid,1,TRUE)='tenant_id'
+                AND pg_get_indexdef(i.indexrelid,2,TRUE)='pay_channel'
+                AND pg_get_indexdef(i.indexrelid,3,TRUE)='pay_trade_no'
+                AND pg_get_expr(i.indpred,i.indrelid,TRUE)='pay_channel IS NOT NULL AND pay_trade_no IS NOT NULL'
+                )""").fetchone()[0]:
             raise ValueError("migration or reconciliation requires review")
     elif db.execute("""SELECT EXISTS (SELECT 1 FROM information_schema.columns
             WHERE table_schema='public' AND table_name='t_order'
               AND column_name IN ('payment_expires_at_ms','close_failure_count','close_retry_after_ms'))""").fetchone()[0]:
         raise ValueError("migration or reconciliation requires review")
-    if len(history)==10:
+    else:
+        ledgers["paymentLedger"] = "SELECT id,pay_channel,pay_trade_no FROM t_order ORDER BY id"
+    if version==10:
         if not db.execute("""SELECT EXISTS (
                 SELECT 1 FROM pg_index i JOIN pg_class c ON i.indexrelid=c.oid
                 WHERE i.indrelid='public.t_revoked_session'::regclass AND i.indisvalid
-                AND c.relname='idx_revoked_session_expiry' AND i.indpred IS NULL
+                AND c.relname='idx_revoked_session_expiry' AND i.indpred IS NULL AND i.indnkeyatts=1
                 AND pg_get_indexdef(i.indexrelid,1,TRUE)='expires_at_epoch')
                 AND EXISTS (SELECT 1 FROM pg_index i
                 WHERE i.indrelid='public.t_revoked_session'::regclass AND i.indisprimary AND i.indisvalid
@@ -163,6 +258,7 @@ def snapshot(db):
     for name in ("t_knowledge_doc","t_knowledge_doc_version","t_knowledge_chunk","t_marketing_task","t_marketing_generation"):
         if db.execute("SELECT to_regclass(%s)",("public."+name,)).fetchone()[0]:
             result[name]=db.execute("SELECT count(*) FROM public."+name).fetchone()[0]
+    require_snapshot(result)
     return result
 
 
@@ -198,13 +294,21 @@ def backup(args):
         json.dump(data,f,ensure_ascii=False,sort_keys=True,indent=2)
         f.flush()
         os.fsync(f.fileno())
-    return {"status":"snapshot_saved","manifestSha256":sha(manifest),"snapshotAt":data["snapshotAt"]}
+    return {"status":"snapshot_saved","manifestSha256":sha(manifest),"snapshotAt":data["snapshotAt"],
+            "unverifiedDeliveries":data["snapshot"].get("unverifiedDeliveries")}
 
 
 def restore(args):
-    from psycopg import sql
     validate_names(args.source,args.target)
     data=read_media(args)
+    if not isinstance(data.get("cluster"), str) or not re.fullmatch("[1-9][0-9]{0,19}", data["cluster"]):
+        raise ValueError("media mismatch")
+    if data["cluster"] == args.cluster_id:
+        raise ValueError("restore requires a distinct target cluster")
+    require_snapshot(data.get("snapshot"))
+    if not isinstance(data.get("snapshotAt"), str) or not datetime.fromisoformat(data["snapshotAt"]).tzinfo:
+        raise ValueError("media mismatch")
+    from psycopg import sql
     archive=args.directory/"database.dump"
     client(args,"pg_restore","--list",str(archive))
     with connect(args,"postgres") as admin:
@@ -227,11 +331,13 @@ def restore(args):
         if diff or extensions(db)!=data["extensions"]:
             raise ValueError("restored ledger mismatch")
     return {"status":"isolated_copy_verified","target":args.target,"cutover":False,
-            "snapshotAt":data["snapshotAt"],"review":["grants","cache","pending_events","media","external_receipts"]}
+            "snapshotAt":data["snapshotAt"],"unverifiedDeliveries":data["snapshot"].get("unverifiedDeliveries"),
+            "review":["grants","cache","pending_events","media","external_receipts"]}
 
 
 def compare(args):
     data=read_media(args)
+    require_snapshot(data.get("snapshot"))
     if data["cluster"]!=args.cluster_id:
         raise ValueError("comparison requires original cluster")
     with connect(args,args.source) as db,db.transaction():
@@ -243,10 +349,10 @@ def compare(args):
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     sub=parser.add_subparsers(dest="operation",required=True)
     for operation in (backup,restore,compare):
-        cmd=sub.add_parser(operation.__name__)
+        cmd=sub.add_parser(operation.__name__,allow_abbrev=False)
         cmd.set_defaults(run=operation)
         cmd.add_argument("--port",type=int,required=True)
         cmd.add_argument("--cluster-id",required=True)
@@ -285,6 +391,7 @@ def main():
             "existing database","target not empty","target lacks a required extension version",
             "untrusted manifest","media mismatch","media changed","restored ledger mismatch",
             "invalid endpoint","invalid source","restore requires a separate unique target",
+            "restore requires a distinct target cluster","incomplete reconciliation profile",
             "media must stay outside the project","comparison requires original cluster"
         }:
             reason=str(exc)
