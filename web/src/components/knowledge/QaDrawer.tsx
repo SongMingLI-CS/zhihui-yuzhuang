@@ -191,14 +191,14 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
               农技 RAG 检索验证
               <Badge tone="violet">沙盒</Badge>
             </h3>
-            <p className="mt-0.5 text-xs text-slate-400">
+            <p className="mt-0.5 text-xs text-slate-600">
               先检索已审核资料，再按可用依据生成或展示原文
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="grid h-8 w-8 place-items-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
+            className="grid h-8 w-8 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 hover:text-slate-600"
             aria-label="关闭"
           >
             <X size={18} />
@@ -206,8 +206,8 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
         </header>
 
         {/* 提示条 */}
-        <div className="flex items-center gap-2 border-b border-slate-100 bg-slate-50/70 px-5 py-2 text-[11px] text-slate-500">
-          <ShieldCheck size={13} className="text-brand-600" />
+        <div className="flex items-center gap-2 border-b border-slate-100 bg-slate-50 px-5 py-2 text-xs leading-5 text-slate-700">
+          <ShieldCheck size={15} className="shrink-0 text-brand-700" />
           在租户“{tenant.name}”可见范围及公共资料中检索。检索分仅用于排序，请结合原文核对。
         </div>
 
@@ -215,7 +215,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
         <div ref={bodyRef} className="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {!started && (
             <div className="space-y-3">
-              <p className="text-xs text-slate-400">试试快速问题，或在上方输入框发起检索：</p>
+              <p className="text-xs text-slate-600">试试快捷问题，或在下方输入农技问题。</p>
               <div className="flex flex-wrap gap-2">
                 {AGRI_QUICK_QUESTIONS.map((q) => (
                   <button
@@ -236,7 +236,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
               <div key={m.id} className="flex justify-end gap-2">
                 <div className="max-w-[85%]">
                   {m.category && (
-                    <p className="mb-1 text-right text-[10px] text-slate-400">
+                    <p className="mb-1 text-right text-[10px] text-slate-600">
                       分类：{CATEGORY_LABELS[m.category]}
                     </p>
                   )}
@@ -261,12 +261,12 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
                         {m.content}
                       </div>
 
-                        {m.mode && <p className="text-xs text-slate-500">
+                        {m.mode && <p className="text-xs text-slate-600">
                           {m.mode === 'generated' ? 'AI 选取原句，请核对出处' : m.mode === 'evidence_only' ? '仅展示检索资料' : '缺少可用依据'}
                         </p>}
                         {m.citations && m.citations.length > 0 && (
                         <div>
-                          <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
+                          <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
                             <FileSearch size={12} />
                             引用溯源 · Top-{m.citations.length}
                           </p>
@@ -284,14 +284,14 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
                                     检索分 {Number.isFinite(c.similarityScore) ? c.similarityScore.toFixed(4) : '—'}
                                   </Badge>
                                   {c.pageNumber != null && (
-                                    <span className="text-[10px] text-slate-400">P{c.pageNumber}</span>
+                                    <span className="text-[10px] text-slate-600">P{c.pageNumber}</span>
                                   )}
                                 </div>
                                 <details className="text-xs leading-5 text-slate-600">
                                   <summary className="cursor-pointer"><Quote size={11} className="mr-1 inline" />展开依据 {i + 1} 的原文</summary>
                                   {c.validUntil && <p>有效期 {c.validFrom} 至 {c.validUntil}</p>}
                                   <p className="whitespace-pre-wrap break-words">{c.chunkText}</p>
-                                  <p className="break-all text-slate-500">SHA-256 {c.contentSha256}</p>
+                                  <p className="break-all text-slate-600">SHA-256 {c.contentSha256}</p>
                                 </details>
                               </li>
                             ))}
@@ -300,10 +300,10 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
                       )}
 
                       {m.disclaimer && (
-                        <p className="text-[11px] italic leading-5 text-slate-400">{m.disclaimer}</p>
+                        <p className="text-[11px] italic leading-5 text-slate-600">{m.disclaimer}</p>
                       )}
                       {m.requestId && (
-                        <p className="num text-right text-[10px] text-slate-300">trace: {m.requestId}</p>
+                        <p className="num text-right text-[10px] text-slate-600">trace: {m.requestId}</p>
                       )}
                     </>
                   )}
@@ -335,7 +335,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
               rows={2}
               aria-label="农技问题"
               placeholder="输入农技问题，如：冬小麦纹枯病如何防治？"
-              className="scrollbar-thin min-h-[52px] flex-1 resize-none rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-700 outline-none transition placeholder:text-slate-300 focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
+              className="scrollbar-thin min-h-[52px] flex-1 resize-none rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-700 outline-none transition placeholder:text-slate-600 focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
             />
             <button
               type="button"
@@ -351,7 +351,7 @@ export function QaDrawer({ open, onClose, initialQuestion }: QaDrawerProps) {
               检索
             </button>
           </div>
-          <p className="mt-1.5 text-right text-[10px] text-slate-300">Enter 发送 · Shift + Enter 换行</p>
+          <p className="mt-1.5 text-right text-[10px] text-slate-600">Enter 发送 · Shift + Enter 换行</p>
         </footer>
       </aside>
     </div>

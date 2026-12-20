@@ -139,7 +139,11 @@ test('验证受保护的工作台、检索对话框与 H5 有效页面无严重�
     await checkAccess(page);
     if (url === '/b/knowledge') {
       await page.getByRole('button', { name: '农技检索验证' }).click();
-      await expect(page.getByRole('dialog')).toBeVisible();
+      const drawer = page.getByRole('dialog');
+      await expect(drawer).toBeVisible();
+      // Test the readable state after the slide-in, including users with reduced motion.
+      await expect(drawer.locator('aside')).toHaveCSS('opacity', '1');
+      await expect(drawer.getByText(/检索分仅用于排序/)).toBeVisible();
       await checkAccess(page, true);
       await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click();
     }
