@@ -89,6 +89,8 @@ class IsolatedCheckoutIT {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String BROWSER_OK =
             "BROWSER_OK submitted=1 dropped=1 pages=3 recovered=1 rejected=8 replayed=1";
+    private static final String MOBILE_OK =
+            "MOBILE_OK pagehide=1 blocked=4 repriced=1 created=2 recoveries=3 cancellations=0";
     private final String runId = UUID.randomUUID().toString();
     private final HttpClient client = HttpClient.newBuilder().proxy(ProxySelector.of(null))
             .connectTimeout(Duration.ofSeconds(4)).version(HttpClient.Version.HTTP_1_1).build();
@@ -101,9 +103,23 @@ class IsolatedCheckoutIT {
             long sku = seed(sql, "browser");
             try (var context = start(lab, root)) {
                 String origin = "http://" + HOST + ":" + context.getWebServer().getPort();
-                runBrowser(root, origin);
+                runBrowser(root, origin, false);
                 assertLedger(sql, sku, 1);
                 System.out.println("CHECKOUT_BROWSER unique=1 quantity=1 stock=3 outbox=1");
+            }
+        }
+    }
+
+    @Test
+    void mobileStorageAndRecoveryFailuresDoNotRepeatCheckout(@TempDir Path root) throws Exception {
+        try (var lab = new DeliveryLab(root)) {
+            lab.start();
+            var sql = new JdbcTemplate(lab.database());
+            long sku = seed(sql, "mobile");
+            try (var context = start(lab, root)) {
+                runBrowser(root, "http://" + HOST + ":" + context.getWebServer().getPort(), true);
+                assertLedger(sql, sku, 2);
+                System.out.println("MOBILE_LEDGER unique=2 quantity=2 stock=2 outbox=2");
             }
         }
     }
@@ -333,8 +349,15 @@ class IsolatedCheckoutIT {
         return path.toRealPath();
     }
 
-    private void runBrowser(Path root, String origin) throws Exception {
-        var builder = new ProcessBuilder(local("node").toString(), local("checkoutDriver").toString(),
+    private void runBrowser(Path root, String origin, boolean mobile) throws Exception {
+        Path driver = local("checkoutDriver");
+        if (mobile) {
+            var sibling = driver.resolveSibling("mobile-recovery.cjs").toRealPath();
+            assertThat(sibling.getParent().equals(driver.getParent())).isTrue();
+            driver = sibling;
+        }
+        String expected = mobile ? MOBILE_OK : BROWSER_OK;
+        var builder = new ProcessBuilder(local("node").toString(), driver.toString(),
                 local("h5Dist").toString(), local("playwright").toString(), local("chromium").toString());
         builder.directory(root.toFile()).redirectErrorStream(true);
         var env = builder.environment();
@@ -352,10 +375,13 @@ class IsolatedCheckoutIT {
             }
             if (!child.waitFor(100, TimeUnit.SECONDS)) fail("Browser timeout");
             String result = Files.readString(output).strip();
-            if (result.matches("BROWSER_STOP [a-z-]+")) fail(result);
+            if (result.matches("(?:BROWSER|MOBILE)_STOP [a-z-]+")) {
+                System.out.println(result);
+                fail(result);
+            }
             assertThat(child.exitValue()).as("browser child").isZero();
-            assertThat(result.equals(BROWSER_OK)).as("browser completion marker").isTrue();
-            System.out.println(BROWSER_OK);
+            assertThat(result.equals(expected)).as("browser completion marker").isTrue();
+            System.out.println(expected);
         } finally {
             if (child.isAlive()) {
                 var descendants = child.descendants().toList();

@@ -93,7 +93,7 @@ test('B 端按已审核的资料检索，核对生成的全文后才能批准该
 
 test('H5 校验收货表单，提交一次含报价与独立恢复凭证的订单', async ({ page }) => {
   const product = { id: 1, skuCode: 'OIL-01', spuName: '合成小磨香油', price: 39.9, stock: 12, status: 'ON_SALE', tenantId,
-    description: '合成商品', imageUrl: '' };
+    version: 1, description: '合成商品', imageUrl: '' };
   let count = 0;
   const orderNo = 'ORD' + '2'.repeat(21);
   await page.route('**/api/v1/products*', reply([product]));
@@ -119,6 +119,35 @@ test('H5 校验收货表单，提交一次含报价与独立恢复凭证的订�
   await submit.click();
   await expect(page.getByRole('dialog').getByText(orderNo)).toBeVisible();
   expect(count).toBe(1);
+});
+
+test('H5 拦截缺版本资料，重载后遇到变价必须再次确认', async ({ page }) => {
+  const item = { id: 1, skuCode: 'OIL-02', spuName: '合成测试商品', price: 8.5, stock: 2, status: 'ON_SALE', tenantId };
+  let catalog: object[] = [item];
+  let attempts = 0;
+  await page.route('**/api/v1/products*', async route => {
+    expect(route.request().headers()['x-tenant-id']).toBe(tenantId);
+    await reply(catalog)(route);
+  });
+  await page.route('**/api/v1/orders/checkout', async route => {
+    attempts++;
+    await route.fulfill({ json: { code: 'C5002', message: '测试不应下单' } });
+  });
+  await page.goto(h5);
+  const buy = page.getByRole('button', { name: /立即下单/ });
+  await expect(page.getByText(/暂时无法核对商品资料和库存/)).toBeVisible();
+  await expect(buy).toHaveCount(0);
+  catalog = [{ ...item, version: 0 }];
+  await page.getByRole('button', { name: /重新加载/ }).click();
+  await expect(buy).toBeEnabled();
+  catalog = [{ ...item, price: 8.51, version: 1 }];
+  await buy.click();
+  await expect(page.getByText(/商品资料、价格或库存已更新/)).toBeVisible();
+  await expect(page.locator('#receiver-name')).toHaveCount(0);
+  await buy.click();
+  await expect(page.locator('#receiver-name')).toBeVisible();
+  await expect(page.getByRole('dialog').locator('button[type="submit"]')).toContainText('8.51');
+  expect(attempts).toBe(0);
 });
 
 async function checkAccess(page: Page, dialog = false) {

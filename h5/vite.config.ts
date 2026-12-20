@@ -16,7 +16,7 @@ export default defineConfig({
       includeAssets: ['favicon.svg', 'pwa-icon.svg'],
       manifest: {
         name: '智汇于庄 · 助农优选', short_name: '智汇于庄',
-        description: '于庄合作社农产品直供与农技问答',
+        description: '浏览在售农产品、查看订单与农技问答',
         theme_color: '#17603a', background_color: '#f4f6ef', display: 'standalone',
         start_url: '/h5/', scope: '/h5/', lang: 'zh-CN',
         icons: [{ src: '/h5/pwa-icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],

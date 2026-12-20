@@ -7,7 +7,8 @@ import { Price } from './ProductCard';
 import { useToast } from './Toast';
 
 export interface SuccessData {
-  resp: OrderCheckoutResponse;
+  // Local-only state. App passes the receipt through without changing the API contract.
+  resp: OrderCheckoutResponse & { storage?: 'saved' | 'pending' | 'retained' };
   product: Product;
 }
 
@@ -67,6 +68,12 @@ export default function OrderSuccessModal({
 
   if (!data) return null;
   const { resp, product } = data;
+  const needsRecovery = resp.storage !== 'saved';
+  const openCenter = () => {
+    onClose();
+    window.dispatchEvent(new Event('orders:changed'));
+    window.requestAnimationFrame(() => document.getElementById('order-center')?.focus());
+  };
 
   const copyOrderNo = async () => {
     try {
@@ -151,14 +158,22 @@ export default function OrderSuccessModal({
             </p>
           </div>
 
-        <p className="mx-5 mb-4 mt-3 text-xs leading-5 text-slate-600">本机保留查单和取消凭证。使用共用设备时，请先妥善保存凭证，再到订单中心清除此店记录。</p>
+          {needsRecovery ? (
+            <p role="alert" className="mx-5 my-4 rounded-xl bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+              {resp.storage === 'retained'
+                ? '凭证已保存，待核对记录未清除。请在订单中心恢复原订单并核对，暂勿重复购买。'
+                : '订单已创建，查单凭证尚未确认转存。请记录订单号，检查浏览器存储后在本机订单中心恢复原订单。请勿清除浏览数据或重新购买。'}
+            </p>
+          ) : (
+            <p className="mx-5 mb-4 mt-3 text-xs leading-5 text-slate-600">本机已保存查单和取消凭证。使用共用设备时，请先妥善保存凭证，再到订单中心清除此店记录。</p>
+          )}
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={needsRecovery ? openCenter : onClose}
             className="mx-5 mb-5 w-[calc(100%-40px)] rounded-xl bg-gradient-to-r from-green-600 to-emerald-500 py-3 text-[14px] font-bold text-white shadow-md shadow-green-600/20 active:scale-[0.98]"
           >
-            完成
+            {needsRecovery ? '前往订单中心' : '完成'}
           </button>
         </div>
       </div>

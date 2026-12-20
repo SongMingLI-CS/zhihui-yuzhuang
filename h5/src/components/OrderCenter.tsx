@@ -13,7 +13,7 @@ import {
 } from '../lib/http';
 import type { GuestOrderListEntry, GuestOrderLookupResponse } from '../types/api';
 import { ORDER_CREDENTIALS_KEY, TENANT_ID } from '../config';
-import { clearIntent, clearStoreRecords, credentialKey, isIntentKey, ownsIntent, pendingIntents, type PurchaseIntent } from '../lib/intent';
+import { clearIntent, clearStoreRecords, credentialKey, isIntentKey, ownsIntent, scanPendingIntents, type PurchaseIntent } from '../lib/intent';
 
 /**
  * 订单中心（阶段 E）：本人订单查询 / 物流状态 / 取消。
@@ -48,6 +48,7 @@ export default function OrderCenter() {
   const [showProof, setShowProof] = useState(false);
   const [oldRecords, setOldRecords] = useState(false);
   const [stored, setStored] = useState(listOrderCredentials);
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const [pending, setPending] = useState<PurchaseIntent[]>([]);
   const [verified, setVerified] = useState<{ orderNo: string; queryToken: string } | null>(null);
   const revision = useRef(0);
@@ -68,10 +69,15 @@ export default function OrderCenter() {
     setEntries([]);
     try {
       setOldRecords(window.localStorage.getItem(ORDER_CREDENTIALS_KEY) !== null);
-      setPending(pendingIntents(window.localStorage, TENANT_ID));
+      const { records, unreadable } = scanPendingIntents(window.localStorage, TENANT_ID);
+      setPending(records);
+      setStorageNotice(unreadable
+        ? `有 ${unreadable} 条待核对记录无法读取。请检查浏览器存储，其他原订单仍可恢复。请勿重复购买。`
+        : null);
     } catch {
+      setOldRecords(false);
       setPending([]);
-      setError('无法读取本机待核对记录，请检查浏览器存储');
+      setStorageNotice('无法读取本机待核对记录，请检查浏览器存储。请勿重复购买。');
     }
     if (local.length === 0) {
       setListBusy(false);
@@ -167,7 +173,11 @@ export default function OrderCenter() {
             return;
           }
           if (!saveOrderCredential(order.orderNo, proof)) throw new Error('storage');
-          clearIntent(window.localStorage, TENANT_ID, recovering);
+          try {
+            clearIntent(window.localStorage, TENANT_ID, recovering);
+          } catch {
+            setError('订单凭证已保存，待核对记录未清除。请检查浏览器存储后再次恢复，勿重复购买。');
+          }
         } catch {
           setError('已查到订单，但本机恢复记录尚未完成转存，请保留凭证。');
         }
@@ -178,7 +188,13 @@ export default function OrderCenter() {
       setVerified({ orderNo: order.orderNo, queryToken: proof });
       void refreshList();
     } catch (err) {
-      if (seq === revision.current) setError(toApiError(err).message);
+      if (seq !== revision.current) return;
+      const failure = toApiError(err);
+      if (recovering && (failure.httpStatus === 0 || failure.httpStatus >= 500)) {
+        setError('暂时无法恢复订单。请检查网络后重试，原记录已保留，勿重复购买。');
+      } else {
+        setError(failure.message);
+      }
     } finally {
       if (seq === revision.current) setBusy(false);
     }
@@ -237,7 +253,7 @@ export default function OrderCenter() {
   };
 
   return (
-    <section className="px-4 pt-6" aria-label="订单中心">
+    <section id="order-center" tabIndex={-1} className="px-4 pt-6" aria-label="订单中心">
       <div className="flex items-center gap-2">
         <ClipboardList size={16} className="text-green-600" />
         <h2 className="text-[15px] font-bold text-slate-800">订单中心</h2>
@@ -260,6 +276,13 @@ export default function OrderCenter() {
             </details>
           )}
         </div>
+        {storageNotice && (
+          <div role="alert" className="mb-2 rounded-xl bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+            <p>{storageNotice}</p>
+            <button type="button" disabled={busy || listBusy} onClick={() => void refreshList()}
+              className="mt-2 rounded-lg border bg-white px-3 py-2">重新读取本机记录</button>
+          </div>
+        )}
       {pending.map((intent) => (
         <div key={intent.idempotencyKey} className="mb-2 rounded-xl bg-amber-50 p-3 text-xs text-amber-900">
           <p>商品 #{intent.skuId} 的下单结果待核对。查询不会新建订单。暂未查到时，请稍后再查或使用相同信息重试。</p>

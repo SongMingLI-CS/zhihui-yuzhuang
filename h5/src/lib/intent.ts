@@ -37,7 +37,9 @@ function read(store: Storage, key: string, skuId: number): PurchaseIntent | null
   const raw = store.getItem(key);
   if (raw === null) return null;
   const record = JSON.parse(raw) as PurchaseIntent;
-  if (!record || record.skuId !== skuId || !/^h5r-[a-zA-Z0-9_-]{32}$/.test(record.idempotencyKey)
+  if (!record || record.skuId !== skuId
+      || typeof record.idempotencyKey !== 'string' || typeof record.recoveryToken !== 'string'
+      || !/^h5r-[a-zA-Z0-9_-]{32}$/.test(record.idempotencyKey)
       || !/^[a-zA-Z0-9_-]{32}$/.test(record.recoveryToken) || record.idempotencyKey.includes(record.recoveryToken)) {
     throw new Error('原订单记录异常，请先核对订单');
   }
@@ -57,18 +59,33 @@ export function beginIntent(store: Storage, tenant: string, skuId: number): Purc
   return created;
 }
 
-export function pendingIntents(store: Storage, tenant: string): PurchaseIntent[] {
-  const rows: PurchaseIntent[] = [];
+/** Inspect each purchase separately. A damaged entry must never hide another SKU. */
+export function scanPendingIntents(store: Storage, tenant: string) {
+  const records: PurchaseIntent[] = [];
+  let unreadable = 0;
   const start = prefix(tenant);
   for (let i = 0; i < store.length; i += 1) {
     const key = store.key(i);
     if (!key || !isIntentKey(key, tenant)) continue;
     const sku = Number(key.slice(start.length));
-    if (!Number.isSafeInteger(sku) || sku <= 0) continue;
-    const row = read(store, key, sku);
-    if (row) rows.push(row);
+    if (!Number.isSafeInteger(sku) || sku <= 0) {
+      unreadable++;
+      continue;
+    }
+    try {
+      const row = read(store, key, sku);
+      if (row) records.push(row);
+    } catch {
+      unreadable++;
+    }
   }
-  return rows;
+  return { records, unreadable };
+}
+
+export function pendingIntents(store: Storage, tenant: string): PurchaseIntent[] {
+  const { records, unreadable } = scanPendingIntents(store, tenant);
+  if (unreadable) throw new Error('原订单记录异常，请先核对订单');
+  return records;
 }
 
 export function ownsIntent(store: Storage, tenant: string, intent: PurchaseIntent): boolean {
@@ -80,7 +97,14 @@ export function clearIntent(store: Storage, tenant: string, intent: PurchaseInte
   const key = prefix(tenant) + intent.skuId;
   if (ownsIntent(store, tenant, intent)) {
     store.removeItem(key);
+    if (store.getItem(key) !== null) throw new Error('订单待核对记录未清除');
   }
+}
+
+/** Display and submit exactly the same price to the cent. */
+export function hasValidQuote(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0.01
+    && Number.isSafeInteger(Math.round(value * 100)) && Number(value.toFixed(2)) === value;
 }
 
 export function checkoutOutcome(code: string) {

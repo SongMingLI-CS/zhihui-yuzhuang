@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ownsIntent, clearStoreRecords, credentialKey, beginIntent, clearIntent, pendingIntents, checkoutOutcome } from './intent';
+import { ownsIntent, clearStoreRecords, credentialKey, beginIntent, clearIntent, pendingIntents, checkoutOutcome, scanPendingIntents, hasValidQuote } from './intent';
 
 function fakeStorage() {
   const values = new Map<string, string>();
@@ -60,6 +60,40 @@ describe('purchase intent', () => {
     expect(() => beginIntent(store, 'shop', 1)).toThrow();
     const denied = { ...fakeStorage(), setItem: () => { throw new Error('denied'); } };
     expect(() => beginIntent(denied, 'shop', 2)).toThrow();
+  });
+
+  it('keeps usable recovery entries when a different SKU is unreadable', () => {
+    const store = fakeStorage();
+    const valid = beginIntent(store, 'shop', 1);
+    const damagedKey = 'yuzhuang.intent.v1.shop.2';
+    store.setItem(damagedKey, '{');
+    store.setItem('yuzhuang.intent.v1.shop.3', JSON.stringify({
+      ...valid, skuId: 3, recoveryToken: [valid.recoveryToken],
+    }));
+    store.setItem('yuzhuang.intent.v1.shop.else.4', 'other');
+    const state = scanPendingIntents(store, 'shop');
+    expect(state.records.length).toBe(1);
+    expect(state.records[0]?.skuId).toBe(1);
+    expect(state.unreadable).toBe(2);
+    expect(() => beginIntent(store, 'shop', 2)).toThrow();
+    expect(() => beginIntent(store, 'shop', 3)).toThrow();
+    expect(store.getItem(damagedKey)).toBe('{');
+  });
+
+  it('detects ignored storage writes and ignored removal of a pending intent', () => {
+    const store = fakeStorage();
+    const silent = { ...store, setItem: () => {}, removeItem: () => {} };
+    expect(() => beginIntent(silent, 'test', 1)).toThrow();
+    const saved = beginIntent(store, 'test', 1);
+    expect(() => clearIntent(silent, 'test', saved)).toThrow();
+    expect(ownsIntent(store, 'test', saved)).toBe(true);
+  });
+
+  it('requires a positive price expressible in cents before displaying checkout', () => {
+    for (const value of [undefined, null, '', '8.50', 0, -1, NaN, Infinity, 1.005, 0.001]) {
+      expect(hasValidQuote(value)).toBe(false);
+    }
+    for (const value of [0.01, 0.29, 1, 8.49, 8.5, 10.01]) expect(hasValidQuote(value)).toBe(true);
   });
 
   it('treats stock, repricing, replay, unknown conflicts and request ambiguity separately', () => {

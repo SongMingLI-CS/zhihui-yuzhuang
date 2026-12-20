@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { MapPin, RefreshCw, ShieldCheck, Truck, X, Zap } from 'lucide-react';
-import type { OrderCheckoutResponse, Product } from '../types/api';
+import type { Product } from '../types/api';
+import type { SuccessData } from './OrderSuccessModal';
 import { checkoutOrder, saveOrderCredential, toApiError } from '../lib/http';
-import { beginIntent, checkoutOutcome, clearIntent, ownsIntent, type PurchaseIntent } from '../lib/intent';
+import { beginIntent, checkoutOutcome, clearIntent, hasValidQuote, ownsIntent, type PurchaseIntent } from '../lib/intent';
 import { DEMO_MODE, DEMO_RECEIVER, ORDER_SOURCE, TENANT_ID } from '../config';
 import { useToast } from './Toast';
 import { Price } from './ProductCard';
@@ -13,7 +14,7 @@ import ProductVisual from './ProductVisual';
 interface CheckoutDrawerProps {
   product: Product | null;
   onClose: () => void;
-  onSuccess: (resp: OrderCheckoutResponse) => void;
+  onSuccess: (resp: SuccessData['resp']) => void;
   onSoldOut: () => void;
 }
 
@@ -72,6 +73,7 @@ export default function CheckoutDrawer({
   }, [open, onClose]);
 
   if (!product) return null;
+  const quoted = hasValidQuote(product.price);
 
   const handleClose = () => {
     if (!submittingRef.current && !submitting) onClose();
@@ -87,6 +89,7 @@ export default function CheckoutDrawer({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!quoted) return;
     const name = recipientName.trim();
     const tel = phone.trim();
     const addr = address.trim();
@@ -137,19 +140,23 @@ export default function CheckoutDrawer({
           toast('error', '未收到匹配的订单凭证，请在订单中心核对，暂勿重新下单');
           return;
         }
-        if (!ownsIntent(window.localStorage, TENANT_ID, intent)) {
-          toast('error', '本机记录已变更，本次提交可能成功。请先核对原订单，暂勿重复购买。');
-          onClose();
-          return;
-        }
-        const saved = saveOrderCredential(resp.orderNo, resp.queryToken);
-        if (saved) {
-          try { clearIntent(window.localStorage, TENANT_ID, intent); } catch { /* Keep recovery available. */ }
-        }
-        toast(saved ? 'success' : 'info', !saved
-          ? '订单已创建，凭证未能转存，请在订单中心恢复'
-          : resp.replayed ? '已找回原订单' : '订单已提交，库存已锁定');
-        onSuccess(resp);
+        // A verified success stays a success even when storage access changes mid-request.
+        // A different tab may have cleared or replaced the intent. Never repopulate it.
+        let storage: SuccessData['resp']['storage'] = 'pending';
+        try {
+          if (!ownsIntent(window.localStorage, TENANT_ID, intent)) {
+            toast('info', '订单已创建，本机记录已变更。请先核对原订单，暂勿重复购买。');
+            onClose();
+            return;
+          }
+          if (saveOrderCredential(resp.orderNo, resp.queryToken)) {
+            storage = 'retained';
+            clearIntent(window.localStorage, TENANT_ID, intent);
+            storage = 'saved';
+          }
+        } catch { /* The receipt reports incomplete local transfer or cleanup. */ }
+        if (storage === 'saved') toast('success', resp.replayed ? '已找回原订单' : '订单已提交');
+        onSuccess({ ...resp, queryToken: undefined, storage });
         void queryClient.invalidateQueries({ queryKey: ['products'] });
       } catch (err) {
         const failure = toApiError(err);
@@ -216,7 +223,9 @@ export default function CheckoutDrawer({
           <div className="min-w-0 flex-1">
             <p className="line-clamp-1 text-[14px] font-bold text-slate-800">{product.spuName}</p>
             <p className="mt-0.5 text-[11px] text-slate-400">购买数量 1</p>
-            <Price value={product.price} />
+            {quoted ? <Price value={product.price} /> : (
+              <p role="alert" className="mt-1 text-xs text-amber-800">暂无有效报价，请关闭并刷新商品后再确认。</p>
+            )}
           </div>
         </div>
 
@@ -292,10 +301,10 @@ export default function CheckoutDrawer({
           {/* 提交按钮：idle → submitting(抢购中…) → 成功/失败 */}
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || !quoted}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-red-500 to-orange-500 py-3.5 text-[15px] font-bold text-white shadow-lg shadow-red-500/25 transition active:scale-[0.98] disabled:opacity-70"
           >
-            {submitting ? (
+            {!quoted ? '等待有效报价' : submitting ? (
               <>
                 <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
                   正在提交…

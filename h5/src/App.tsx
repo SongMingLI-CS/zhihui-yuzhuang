@@ -1,5 +1,5 @@
 import { lazy, Suspense, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useCatalog } from './hooks/useCatalog';
 import { AlertCircle, BadgeCheck, MapPin, RefreshCw, ShoppingBasket, Sprout, Truck, Wheat } from 'lucide-react';
 import TopBar from './components/TopBar';
 import HeroBanner from './components/HeroBanner';
@@ -9,7 +9,6 @@ import type { SuccessData } from './components/OrderSuccessModal';
 import Providers from './components/Providers';
 import OfflineNotice from './components/OfflineNotice';
 import type { OrderCheckoutResponse, Product } from './types/api';
-import { fetchProducts, toApiError } from './lib/http';
 import OrderCenter from './components/OrderCenter';
 import { DEMO_MODE } from './config';
 
@@ -21,13 +20,7 @@ const AgriQA = lazy(() => import('./components/AgriQA'));
 function ShopPage() {
   const [buyTarget, setBuyTarget] = useState<Product | null>(null);
   const [success, setSuccess] = useState<SuccessData | null>(null);
-  const productsQuery = useQuery({ queryKey: ['products'], queryFn: fetchProducts });
-  const products = productsQuery.data ?? [];
-  const loading = productsQuery.isPending;
-  const error = productsQuery.error ? toApiError(productsQuery.error).message : null;
-  const reload = () => { void productsQuery.refetch(); };
-
-  const handleBuy = (p: Product) => setBuyTarget(p);
+  const { products, online, loading, error, busy, notice, reload, handleBuy } = useCatalog(setBuyTarget);
 
   const handleOrderSuccess = (resp: OrderCheckoutResponse) => {
     if (buyTarget) setSuccess({ resp, product: buyTarget });
@@ -42,8 +35,8 @@ function ShopPage() {
 
   return (
     <div className="min-h-screen">
-      <OfflineNotice />
       <TopBar />
+      <OfflineNotice online={online} />
 
       <div className="shop-layout">
         <aside className="origin-story" aria-label="于庄助农项目介绍">
@@ -75,6 +68,7 @@ function ShopPage() {
             <button
               type="button"
               onClick={reload}
+              disabled={!online || busy}
               className="flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200 active:scale-95"
             >
               <RefreshCw size={12} />
@@ -82,7 +76,16 @@ function ShopPage() {
             </button>
           </div>
 
-          {loading ? (
+          {online && !error && (busy || notice) && (
+            <p role="status" className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
+              {busy ? '正在核对价格和库存…' : notice}
+            </p>
+          )}
+          {!online ? (
+            <p className="mt-3 rounded-xl bg-white px-4 py-5 text-sm text-slate-600">
+              暂时无法核对在售商品。联网后将自动刷新。
+            </p>
+          ) : loading ? (
             <div className="mt-3 space-y-3">
               {[0, 1, 2].map((i) => (
                 <div key={i} className="overflow-hidden rounded-2xl bg-white ring-1 ring-slate-900/5">
@@ -102,13 +105,12 @@ function ShopPage() {
             <div className="mt-4 rounded-2xl bg-white p-6 text-center ring-1 ring-slate-100">
               <AlertCircle size={28} className="mx-auto text-red-400" />
               <p className="mt-2 text-[13px] leading-relaxed text-slate-500">
-                加载失败：{error}
-                <br />
-                请确认后端服务已启动
+                暂时无法核对商品资料和库存，请稍后重新加载。
               </p>
               <button
                 type="button"
                 onClick={reload}
+                disabled={busy}
                 className="mt-4 flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-green-600 to-emerald-500 px-5 py-2 text-[13px] font-bold text-white shadow-md shadow-green-600/20 active:scale-95"
               >
                 <RefreshCw size={14} />
@@ -118,13 +120,12 @@ function ShopPage() {
           ) : products.length === 0 ? (
             <div className="mt-4 rounded-2xl bg-white p-8 text-center ring-1 ring-slate-100">
               <Wheat size={30} className="mx-auto text-green-400" />
-              <p className="mt-2 text-[14px] font-semibold text-slate-500">本场暂无在售特产</p>
-              <p className="mt-1 text-[11px] text-slate-400">敬请关注下一场助农特惠</p>
+              <p className="mt-2 text-[14px] font-semibold text-slate-500">本店暂无在售商品</p>
             </div>
           ) : (
             <div className="mt-3 space-y-3">
               {products.map((p, i) => (
-                <ProductCard key={p.id} product={p} index={i} onBuy={handleBuy} />
+                <ProductCard key={p.id} product={p} index={i} busy={busy} onBuy={handleBuy} />
               ))}
             </div>
           )}
