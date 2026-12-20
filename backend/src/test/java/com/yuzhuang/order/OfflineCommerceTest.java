@@ -56,7 +56,7 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Only in-memory H2. No application config, bootstrap data, web server, broker or credentials. */
+/** Default tests use in-memory H2. A separate opt-in IT supplies its own isolated datasource. */
 class OfflineCommerceTest {
     static final String TENANT = "shop-a";
     static final BigDecimal PRICE = new BigDecimal("8.50");
@@ -79,6 +79,10 @@ class OfflineCommerceTest {
         var ds = new DriverManagerDataSource("jdbc:h2:mem:isolated_" + UUID.randomUUID()
                 + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000");
         new ResourceDatabasePopulator(new ClassPathResource("schema-test.sql")).execute(ds);
+        setupWith(ds);
+    }
+
+    void setupWith(DriverManagerDataSource ds) {
         var config = new MybatisConfiguration(new Environment("fixture", new JdbcTransactionFactory(), ds));
         config.setMapUnderscoreToCamelCase(true);
         config.addMapper(ProductSkuMapper.class);
@@ -110,8 +114,10 @@ class OfflineCommerceTest {
         if (db != null) {
             try (var session = db) {
                 db.rollback(true);
-                try (var statement = db.getConnection().createStatement()) {
-                    statement.execute("SET DB_CLOSE_DELAY 0");
+                if ("H2".equals(db.getConnection().getMetaData().getDatabaseProductName())) {
+                    try (var statement = db.getConnection().createStatement()) {
+                        statement.execute("SET DB_CLOSE_DELAY 0");
+                    }
                 }
             }
         }
