@@ -25,7 +25,6 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -81,7 +80,8 @@ class WebContractTest extends WebAuthTestSupport {
                         .content("{}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("A1001"))
-                .andExpect(jsonPath("$.message").value(containsString("姓名不能为空")));
+                .andExpect(jsonPath("$.message").value(ResultCode.PARAM_ERROR.getMessage()))
+                .andExpect(jsonPath("$.data").isEmpty());
     }
 
     @Test

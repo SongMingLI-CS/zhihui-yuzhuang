@@ -193,8 +193,8 @@ async def delete_doc(payload: KnowledgeDeleteRequest, request: Request) -> JSONR
             tenant_id=effective_tenant, title=payload.title.strip(),
             version=payload.version, content_sha256=payload.contentSha256,
         )
-    except KnowledgeServiceError as exc:
-        error = ApiResponse.fail(code="A1001", message=str(exc), request_id=request_id)
+    except KnowledgeServiceError:
+        error = ApiResponse.fail(code="A1001", message="未能删除该版本，请刷新并核对文档", request_id=request_id)
         return JSONResponse(status_code=409, content=error.model_dump(mode="json"))
     except Exception as exc:  # noqa: BLE001
         logger.error("knowledge_delete_failed request_id=%s type=%s", request_id, type(exc).__name__)
@@ -223,8 +223,8 @@ async def preview_doc(payload: KnowledgeRevision, request: Request) -> JSONRespo
         )
     except AuthError as exc:
         return error_response(exc, request_id)
-    except KnowledgeServiceError as exc:
-        error = ApiResponse.fail(code="A1001", message=str(exc), request_id=request_id)
+    except KnowledgeServiceError:
+        error = ApiResponse.fail(code="A1001", message="无法预览该版本，请刷新并核对文档", request_id=request_id)
         return JSONResponse(status_code=409, content=error.model_dump(mode="json"))
     except Exception as exc:
         logger.error("knowledge_preview_failed request_id=%s type=%s", request_id, type(exc).__name__)
@@ -258,8 +258,8 @@ async def review_doc(payload: KnowledgeReviewRequest, request: Request) -> JSONR
             reviewed_by=principal.username,
             comment=payload.comment or "",
         )
-    except KnowledgeServiceError as exc:
-        error_payload = ApiResponse.fail(code="A1001", message=str(exc), request_id=request_id)
+    except KnowledgeServiceError:
+        error_payload = ApiResponse.fail(code="A1001", message="审核未生效，请重新核对文档版本及状态", request_id=request_id)
         return JSONResponse(status_code=409, content=error_payload.model_dump(mode="json"))
     except Exception as exc:  # noqa: BLE001
         logger.error("knowledge_review_failed request_id=%s type=%s", request_id, type(exc).__name__)

@@ -36,13 +36,15 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
-    /** 业务异常（code 未命中枚举时按 HTTP 200 返回业务码，交由前端按 code 处理）。 */
+    /** 错误码和提示只能来自公开枚举。未知码或误用成功码按系统错误处理。 */
     @ExceptionHandler(BusinessException.class)
     public ResponseEntity<ApiResponse<Void>> handleBusinessException(BusinessException ex) {
         ResultCode rc = ResultCode.ofCode(ex.getCode());
-        HttpStatus status = (rc != null) ? rc.getHttpStatus() : HttpStatus.OK;
-        log.warn("[business] code={}, requestId={}", ex.getCode(), TraceContext.getRequestId());
-        return ResponseEntity.status(status).body(ApiResponse.fail(ex.getCode(), ex.getMessage()));
+        if (rc == null || rc == ResultCode.SUCCESS) {
+            rc = ResultCode.SYSTEM_ERROR;
+        }
+        log.warn("[business] code={}, requestId={}", rc.getCode(), TraceContext.getRequestId());
+        return ResponseEntity.status(rc.getHttpStatus()).body(ApiResponse.fail(rc));
     }
 
     /** @RequestBody + @Valid 校验失败。 */

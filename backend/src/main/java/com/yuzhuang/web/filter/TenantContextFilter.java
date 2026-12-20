@@ -6,7 +6,6 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.slf4j.MDC;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
@@ -16,7 +15,7 @@ import java.io.IOException;
 
 /**
  * 租户上下文过滤器：从 {@code X-Tenant-Id} 提取租户标识写入
- * {@link TenantContext}（线程级）并同步到 MDC 用于日志打点；
+ * {@link TenantContext}（线程级）。请求头未经身份校验，不写入日志上下文。
  * 缺省回退 {@code global}。
  */
 @Component
@@ -26,13 +25,11 @@ public class TenantContextFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
-        TenantContext.setTenantId(request.getHeader(HeaderNames.X_TENANT_ID));
-        MDC.put(TenantContext.MDC_TENANT_ID, TenantContext.getTenantId());
         try {
+            TenantContext.setTenantId(request.getHeader(HeaderNames.X_TENANT_ID));
             filterChain.doFilter(request, response);
         } finally {
             TenantContext.clear();
-            MDC.remove(TenantContext.MDC_TENANT_ID);
         }
     }
 }

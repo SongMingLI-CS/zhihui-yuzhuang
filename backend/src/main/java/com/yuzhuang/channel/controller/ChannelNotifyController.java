@@ -26,7 +26,7 @@ import java.util.Optional;
  * <p>行为约定（与「不得假装已接入」的验收要求一致）：
  * <ul>
  *   <li>渠道未在配置中登记 → 404 + A1004；</li>
- *   <li>渠道未启用/缺少密钥 → 503 + C5003，并说明未配置原因（不接收任何回调）；</li>
+ *   <li>渠道未启用/缺少密钥 → 503 + C5003，不回显内部配置细节；</li>
  *   <li>已启用但签名校验失败/过期 → 403 + A1003；</li>
  *   <li>签名校验通过 → 501 + C5004（订单回流逻辑待拿到真实凭证后实现，当前绝不落单）。</li>
  * </ul>
@@ -54,27 +54,24 @@ public class ChannelNotifyController {
         Optional<ChannelAdapter> adapterOpt = registry.find(channel);
         if (adapterOpt.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(ApiResponse.fail(ResultCode.NOT_FOUND.getCode(), "不支持的渠道：" + channel));
+                    .body(ApiResponse.fail(ResultCode.NOT_FOUND));
         }
         ChannelAdapter adapter = adapterOpt.get();
         if (!adapter.enabled()) {
-            log.warn("[channel] notify rejected (not configured) channel={}", channel);
+            log.warn("[channel] notify rejected (not configured)");
             return ResponseEntity.status(ResultCode.CHANNEL_NOT_CONFIGURED.getHttpStatus())
-                    .body(ApiResponse.fail(ResultCode.CHANNEL_NOT_CONFIGURED.getCode(),
-                            adapter.disabledReason()));
+                    .body(ApiResponse.fail(ResultCode.CHANNEL_NOT_CONFIGURED));
         }
         ChannelSignatureVerifier.Result result = adapter.verifySignature(
                 timestamp, rawBody, signature, Instant.now().getEpochSecond());
         if (!result.ok()) {
-            log.warn("[channel] signature rejected channel={}, result={}", channel, result);
+            log.warn("[channel] signature rejected");
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(ApiResponse.fail(ResultCode.FORBIDDEN.getCode(),
-                            "渠道回调签名校验失败：" + result));
+                    .body(ApiResponse.fail(ResultCode.FORBIDDEN));
         }
         // 签名通过但订单回流尚未实现：明确返回未实现，绝不假装已受理
-        log.warn("[channel] intake not implemented channel={}", channel);
+        log.warn("[channel] intake not implemented");
         return ResponseEntity.status(ResultCode.CHANNEL_INTAKE_NOT_IMPLEMENTED.getHttpStatus())
-                .body(ApiResponse.fail(ResultCode.CHANNEL_INTAKE_NOT_IMPLEMENTED.getCode(),
-                        "渠道 " + channel + " 已通过签名校验，但订单回流逻辑尚未实现，请勿在生产启用"));
+                .body(ApiResponse.fail(ResultCode.CHANNEL_INTAKE_NOT_IMPLEMENTED));
     }
 }

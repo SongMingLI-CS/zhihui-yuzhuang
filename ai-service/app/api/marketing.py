@@ -84,8 +84,8 @@ async def marketing_generate(
                     intent=keys[0], request_payload=payload.model_dump(mode="json"))
     try:
         previous = await tasks.reserve(**identity)
-    except MarketingTaskError as exc:
-        return _failure(409, "A1001", str(exc), request_id)
+    except MarketingTaskError:
+        return _failure(409, "A1001", "请先核对原生成记录和请求内容，避免重复生成", request_id)
     except Exception as exc:
         logger.warning("marketing_reserve_failed request_id=%s type=%s", request_id, type(exc).__name__)
         return _failure(503, "A5001", "暂时无法确认生成记录，本次未调用模型", request_id)
@@ -151,8 +151,8 @@ async def marketing_detail(task_id: int, request: Request) -> JSONResponse:
         )
     except AuthError as exc:
         return error_response(exc, request_id)
-    except MarketingTaskError as exc:
-        return _failure(404, "A1001", str(exc), request_id)
+    except MarketingTaskError:
+        return _failure(404, "A1001", "未找到可访问的稿件", request_id)
     except Exception as exc:
         logger.warning("marketing_detail_failed request_id=%s type=%s", request_id, type(exc).__name__)
         return _failure(503, "A5001", "暂时无法查询稿件", request_id)
@@ -210,8 +210,8 @@ async def _task_action(
             content_sha256=payload.contentSha256,
             comment=payload.comment or "",
         )
-    except MarketingTaskError as exc:
-        return _failure(409, "A1001", str(exc), request_id)
+    except MarketingTaskError:
+        return _failure(409, "A1001", "操作未生效，请刷新后核对稿件、审批状态和操作说明", request_id)
     except Exception as exc:  # noqa: BLE001
         logger.error("marketing_transition_failed request_id=%s type=%s", request_id, type(exc).__name__)
         error_payload = ApiResponse.fail(

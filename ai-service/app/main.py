@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
 from app import __version__
 from app.api.health import router as health_router
@@ -52,9 +53,16 @@ async def lifespan(app: FastAPI):
         # 数据库暂不可达时不阻断进程启动：/healthz 会返回 503，
         # 待数据库恢复后调用方可继续使用连接池。
         logger.error("pool_unavailable type=%s", type(exc).__name__)
-    yield
-    await close_pool()
-    logger.info("ai-service 已停止")
+    try:
+        yield
+    finally:
+        try:
+            await close_pool()
+        except Exception as exc:
+            logger.error("pool_close_failed type=%s", type(exc).__name__)
+            # ASGI servers print the exception chain on failed shutdown.
+            raise RuntimeError("database pool shutdown failed") from None
+        logger.info("ai-service 已停止")
 
 
 app = FastAPI(
@@ -69,6 +77,25 @@ app = FastAPI(
 
 
 app.add_middleware(RequestLimits, prefix=settings.api_prefix)
+
+
+@app.exception_handler(HTTPException)
+async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+    """Keep framework errors traceable without reflecting arbitrary details or headers."""
+    code, message = {
+        401: ("A1002", "请重新登录"),
+        403: ("A1003", "无权访问该资源"),
+        404: ("A1004", "请求的资源不存在"),
+        405: ("A1001", "请求方式不受支持"),
+    }.get(exc.status_code, ("A5001", "服务暂不可用") if exc.status_code >= 500
+          else ("A1001", "请求参数不符合要求"))
+    payload = ApiResponse.fail(code=code, message=message, request_id=request.state.request_id)
+    headers = {}
+    if exc.status_code == 405 and exc.headers:
+        methods = [method.strip() for method in exc.headers.get("Allow", "").split(",")]
+        if set(methods) <= {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}:
+            headers["Allow"] = ", ".join(methods)
+    return JSONResponse(status_code=exc.status_code, content=payload.model_dump(mode="json"), headers=headers)
 
 
 @app.exception_handler(RequestValidationError)

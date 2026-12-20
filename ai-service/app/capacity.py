@@ -150,6 +150,7 @@ class RequestLimits:
         meter = Meter(limit,expiry=start+seconds)
         token = _current.set(meter)
         status = 0
+        interrupted = False
         async def outbound(message):
             nonlocal status
             if message["type"]=="http.response.start":
@@ -159,18 +160,29 @@ class RequestLimits:
                 headers["Cache-Control"]="no-store"
             await send(message)
         try:
-            async with gate.hold(seconds):
-                await self.app(scope,receive,outbound)
-        except Exception as exc:
-            if status:
-                raise
-            code = 503 if isinstance(exc,Busy) else 504 if isinstance(exc,TimeoutError) else 500
-            logger.warning("request_failed request_id=%s type=%s",rid,type(exc).__name__)
-            payload = ApiResponse.fail(code="A5001", message="暂时无法完成请求，写入结果请先核对记录",request_id=rid)
-            response = JSONResponse(payload.model_dump(mode="json"),status_code=code)
-            await response(scope,receive,outbound)
+            try:
+                async with gate.hold(seconds):
+                    await self.app(scope, receive, outbound)
+            except Exception as exc:
+                if status:
+                    raise  # Once headers are sent a second response is invalid.
+                code = 503 if isinstance(exc, Busy) else 504 if isinstance(exc, TimeoutError) else 500
+                logger.warning("request_failed request_id=%s type=%s", rid, type(exc).__name__)
+                payload = ApiResponse.fail(code="A5001", message="暂时无法完成请求，写入结果请先核对记录",
+                                           request_id=rid)
+                response = JSONResponse(payload.model_dump(mode="json"), status_code=code)
+                await response(scope, receive, outbound)
+        except asyncio.CancelledError:
+            interrupted = True
+            raise
+        except Exception:
+            # Also cover a broken transport while sending our own error. Do not
+            # hand the ASGI server either exception chain or try a third send.
+            interrupted = True
+            logger.warning("request_interrupted request_id=%s status=%d", rid, status)
+            raise RuntimeError("response interrupted") from None
         finally:
             meter.finish()
             _current.reset(token)
-            logger.info("request_finished request_id=%s route=%s status=%d elapsed_ms=%d usage=%s",
-                        rid,name,status,int((time.monotonic()-start)*1000),json.dumps(meter.snapshot()))
+            logger.info("request_finished request_id=%s route=%s status=%d interrupted=%s elapsed_ms=%d usage=%s",
+                        rid,name,status,interrupted,int((time.monotonic()-start)*1000),json.dumps(meter.snapshot()))
