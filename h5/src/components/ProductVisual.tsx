@@ -44,7 +44,7 @@ export default function ProductVisual({ product, compact = false }: { product: P
           </>
         )}
       </svg>
-      {!compact && <span className="absolute bottom-4 right-4 rounded-full border border-white/80 bg-white/70 px-3 py-1 text-[10px] font-semibold tracking-wider text-green-800 shadow-sm backdrop-blur">于庄产地直供</span>}
+      {!compact && <span className="absolute bottom-4 right-4 rounded-full border border-white/80 bg-white/70 px-3 py-1 text-[10px] font-semibold tracking-wider text-green-800 shadow-sm backdrop-blur">商品示意图</span>}
     </div>
   );
 }

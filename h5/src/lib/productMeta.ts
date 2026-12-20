@@ -19,33 +19,14 @@ export function tagClass(tone: TagTone): string {
   return TONE_CLASSES[tone];
 }
 
-/**
- * 特产标签：后端 ProductSkuResponse 未含 tags 字段，故按商品名/SKU 编码
- * 派生展示标签（非遗石磨 / 绿色农产品 / 于庄直发等）。
- */
+/** Only use fields explicitly recorded in the catalog. */
 export function productTags(p: Product): ProductTag[] {
-  const name = p.spuName || '';
-  const code = p.skuCode || '';
-  if (name.includes('香油') || code.includes('SESAME')) {
-    return [
-      { text: '非遗石磨', tone: 'amber' },
-      { text: '于庄直发', tone: 'green' },
-    ];
+  const tags: ProductTag[] = [];
+  if (p.origin?.trim()) tags.push({ text: p.origin.trim(), tone: 'green' });
+  if (p.category?.trim() && p.category.trim() !== p.origin?.trim()) {
+    tags.push({ text: p.category.trim(), tone: 'blue' });
   }
-  if (name.includes('小麦粉') || name.includes('面粉') || code.includes('FLOUR')) {
-    return [
-      { text: '绿色农产品', tone: 'green' },
-      { text: '富硒认证', tone: 'blue' },
-      { text: '于庄直发', tone: 'green' },
-    ];
-  }
-  if (name.includes('蜂蜜') || name.includes('蜂') || code.includes('HONEY')) {
-    return [
-      { text: '天然土蜂蜜', tone: 'amber' },
-      { text: '于庄直发', tone: 'green' },
-    ];
-  }
-  return [{ text: '于庄直发', tone: 'green' }];
+  return tags;
 }
 
 export interface StockMeta {
@@ -62,5 +43,5 @@ export function stockMeta(p: Product): StockMeta {
   if (p.stock <= 30) {
     return { text: `仅剩 ${formatStock(p.stock)} 件`, soldOut: false, low: true };
   }
-  return { text: `仅剩 ${formatStock(p.stock)} 件`, soldOut: false, low: false };
+  return { text: `库存 ${formatStock(p.stock)} 件`, soldOut: false, low: false };
 }

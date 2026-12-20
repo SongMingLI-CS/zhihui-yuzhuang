@@ -9,7 +9,7 @@ import type { SuccessData } from './components/OrderSuccessModal';
 import Providers from './components/Providers';
 import OfflineNotice from './components/OfflineNotice';
 import type { OrderCheckoutResponse, Product } from './types/api';
-import { fetchProducts, saveOrderCredential, toApiError } from './lib/http';
+import { fetchProducts, toApiError } from './lib/http';
 import OrderCenter from './components/OrderCenter';
 import { DEMO_MODE } from './config';
 
@@ -31,8 +31,6 @@ function ShopPage() {
 
   const handleOrderSuccess = (resp: OrderCheckoutResponse) => {
     if (buyTarget) setSuccess({ resp, product: buyTarget });
-    // 保存本人订单查询凭证（仅订单号 + 一次性凭证，便于订单中心查询/取消）
-    saveOrderCredential(resp.orderNo, resp.queryToken);
     setBuyTarget(null);
     reload(); // 下单后刷新实时库存
   };
@@ -52,11 +50,11 @@ function ShopPage() {
           <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-emerald-50"><Sprout size={14} />河南 · 周口 · 鹿邑</span>
           <p className="mt-8 text-xs font-semibold uppercase tracking-[0.24em] text-amber-300">FROM FIELD TO TABLE</p>
           <h1 className="mt-3 text-4xl font-bold leading-[1.18] tracking-[-0.04em] text-white">一份好物，<br />一条更短的助农链路。</h1>
-          <p className="mt-5 max-w-md text-sm leading-7 text-emerald-100/80">由合作社直接连接消费者，让传统工艺、当季农产和真实库存，在同一个轻量入口里被看见。</p>
+          <p className="mt-5 max-w-md text-sm leading-7 text-emerald-100/80">浏览在售商品，核对价格与库存，提交后在订单中心查看履约进度。</p>
           <div className="mt-9 grid max-w-md grid-cols-3 gap-3">
-            <span className="origin-stat"><BadgeCheck size={18} />产地认证</span>
-            <span className="origin-stat"><Truck size={18} />合作社直发</span>
-            <span className="origin-stat"><MapPin size={18} />全程可溯源</span>
+            <span className="origin-stat"><BadgeCheck size={18} />商品资料</span>
+            <span className="origin-stat"><Truck size={18} />配送进度</span>
+            <span className="origin-stat"><MapPin size={18} />订单查询</span>
           </div>
         </aside>
         <div className="shop-column">
@@ -70,9 +68,9 @@ function ShopPage() {
             <div>
               <h2 className="flex items-center gap-1.5 text-[17px] font-extrabold text-slate-800">
                 <ShoppingBasket size={18} className="text-green-600" />
-                今日助农秒杀专场
+                在售农产品
               </h2>
-              <p className="mt-1 text-[11px] text-slate-400">产地直供 · 限量抢购 · 先到先得</p>
+              <p className="mt-1 text-[11px] text-slate-400">请核对商品单价、规格与可售库存</p>
             </div>
             <button
               type="button"
@@ -162,9 +160,9 @@ function ShopPage() {
             </p>
             <p>
               <b className="text-slate-600">订单查询凭证：</b>
-              下单成功后系统会下发一次性查询凭证（queryToken），仅保存在您的浏览器本机，
-              用于本人订单查询与取消。凭证在服务端以不可逆哈希保存，
-              遗失后无法找回，也不会通过短信/邮件自动发送。
+              浏览器在提交前保存购买标识和查询凭证，不在本地保存收货信息。响应中断时可凭本机记录恢复。
+              查单和取消都需要凭证，服务端只保存其摘要。成功后本机最多保留最近 20 笔记录，
+              清除记录或浏览器数据会失去本机查单能力。请勿在共用设备上保留凭证。
             </p>
             <p>
               <b className="text-slate-600">用户协议（要点）：</b>
@@ -179,12 +177,13 @@ function ShopPage() {
       </div>
 
       {/* 确认下单抽屉 */}
-      <Suspense fallback={null}><CheckoutDrawer
+      <Suspense fallback={null}>{buyTarget && <CheckoutDrawer
+        key={buyTarget.id}
         product={buyTarget}
         onClose={() => setBuyTarget(null)}
         onSuccess={handleOrderSuccess}
         onSoldOut={handleSoldOut}
-      /></Suspense>
+      />}</Suspense>
 
       {/* 抢购成功弹窗 */}
       <Suspense fallback={null}><OrderSuccessModal data={success} onClose={() => setSuccess(null)} /></Suspense>

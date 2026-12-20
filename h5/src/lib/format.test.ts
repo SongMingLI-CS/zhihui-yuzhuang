@@ -8,6 +8,7 @@ const product = (overrides: Partial<Product> = {}): Product => ({
   skuCode: 'SKU1001',
   spuName: '鹿邑试量传统石磨小磨香油（500ml）',
   price: 68,
+  version: 0,
   stock: 799,
   status: 'ON_SALE',
   tenantId: 'tenant_yuzhuang_001',
@@ -23,7 +24,8 @@ describe('storefront presentation helpers', () => {
   });
 
   it('derives product tags and stock states', () => {
-    expect(productTags(product()).map((item) => item.text)).toContain('非遗石磨');
+    expect(productTags(product())).toEqual([]);
+    expect(productTags(product({ origin: '试验产区' })).map((item) => item.text)).toContain('试验产区');
     expect(stockMeta(product({ stock: 9 })).low).toBe(true);
     expect(stockMeta(product({ stock: 0 })).soldOut).toBe(true);
   });

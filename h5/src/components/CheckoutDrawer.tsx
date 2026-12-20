@@ -2,19 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { MapPin, RefreshCw, ShieldCheck, Truck, X, Zap } from 'lucide-react';
 import type { OrderCheckoutResponse, Product } from '../types/api';
-import { checkoutOrder, toApiError } from '../lib/http';
-import { DEMO_MODE, DEMO_RECEIVER, ORDER_SOURCE } from '../config';
+import { checkoutOrder, saveOrderCredential, toApiError } from '../lib/http';
+import { beginIntent, checkoutOutcome, clearIntent, ownsIntent, type PurchaseIntent } from '../lib/intent';
+import { DEMO_MODE, DEMO_RECEIVER, ORDER_SOURCE, TENANT_ID } from '../config';
 import { useToast } from './Toast';
 import { Price } from './ProductCard';
 import ProductVisual from './ProductVisual';
 
-/** 幂等键：优先 crypto.randomUUID()，非安全上下文回退时间戳随机串 */
-function genIdempotencyKey(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `idem-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
 
 interface CheckoutDrawerProps {
   product: Product | null;
@@ -43,6 +37,9 @@ export default function CheckoutDrawer({
   const [errors, setErrors] = useState<FieldErrors>({});
   const queryClient = useQueryClient();
   const checkoutMutation = useMutation({
+    networkMode: 'always',
+    retry: false,
+    gcTime: 0,
     mutationFn: ({ payload, key }: { payload: Parameters<typeof checkoutOrder>[0]; key: string }) => checkoutOrder(payload, key),
   });
   const submitting = checkoutMutation.isPending;
@@ -53,9 +50,6 @@ export default function CheckoutDrawer({
   const submittingRef = useRef(false);
   const open = product != null;
 
-  useEffect(() => {
-    submittingRef.current = submitting;
-  }, [submitting]);
 
   // 打开时锁背景滚动并自动聚焦首字段
   useEffect(() => {
@@ -80,7 +74,7 @@ export default function CheckoutDrawer({
   if (!product) return null;
 
   const handleClose = () => {
-    if (!submitting) onClose();
+    if (!submittingRef.current && !submitting) onClose();
   };
 
   const fillDemo = () => {
@@ -113,28 +107,85 @@ export default function CheckoutDrawer({
       addressRef.current?.focus();
       return;
     }
-    if (submitting) return;
+    if (submittingRef.current || submitting) return;
+    if (!navigator.onLine) {
+      toast('error', '当前离线，联网并核对商品后再提交');
+      return;
+    }
+    submittingRef.current = true;
 
-    const payload = {
+    const payload: Omit<Parameters<typeof checkoutOrder>[0], "recoveryToken"> = {
       orderSource: ORDER_SOURCE,
-      remark: 'C端H5秒杀场',
+      remark: 'H5 商店',
       items: [{ skuId: product.id, quantity: 1, expectedUnitPrice: product.price }],
       receiverAddress: { recipientName: name, phone: tel, detailedAddress: addr },
     };
-    try {
-      const resp = await checkoutMutation.mutateAsync({ payload, key: genIdempotencyKey() });
-      toast('success', '下单成功，正在生成订单…');
-      onSuccess(resp);
-      void queryClient.invalidateQueries({ queryKey: ['products'] });
-    } catch (err) {
-      const apiErr = toApiError(err);
-      // 契约：库存售罄 409 / B2001 → 指定话术
-      if (apiErr.code === 'B2001' || apiErr.httpStatus === 409) {
-        toast('error', '手慢了，该批次特产已被抢光');
-        onSoldOut();
-      } else {
-        toast('error', apiErr.message || '下单失败，请稍后重试');
+    const submit = async () => {
+      let intent: PurchaseIntent;
+      try {
+        intent = beginIntent(window.localStorage, TENANT_ID, product.id);
+      } catch {
+        toast('error', '无法保存订单恢复凭证，请检查浏览器存储。未提交订单。');
+        return;
       }
+      try {
+        const resp = await checkoutMutation.mutateAsync({
+          payload: { ...payload, recoveryToken: intent.recoveryToken },
+          key: intent.idempotencyKey,
+        });
+        if (!resp.orderNo || resp.queryToken !== intent.recoveryToken) {
+          toast('error', '未收到匹配的订单凭证，请在订单中心核对，暂勿重新下单');
+          return;
+        }
+        if (!ownsIntent(window.localStorage, TENANT_ID, intent)) {
+          toast('error', '本机记录已变更，本次提交可能成功。请先核对原订单，暂勿重复购买。');
+          onClose();
+          return;
+        }
+        const saved = saveOrderCredential(resp.orderNo, resp.queryToken);
+        if (saved) {
+          try { clearIntent(window.localStorage, TENANT_ID, intent); } catch { /* Keep recovery available. */ }
+        }
+        toast(saved ? 'success' : 'info', !saved
+          ? '订单已创建，凭证未能转存，请在订单中心恢复'
+          : resp.replayed ? '已找回原订单' : '订单已提交，库存已锁定');
+        onSuccess(resp);
+        void queryClient.invalidateQueries({ queryKey: ['products'] });
+      } catch (err) {
+        const failure = toApiError(err);
+        const outcome = checkoutOutcome(failure.code);
+        if (outcome === 'stock' || outcome === 'price' || outcome === 'unavailable' || outcome === 'invalid') {
+          // A stock conflict can follow a concurrent commit of this same intent.
+          // Keep its proof until a lookup or a successful idempotent retry.
+          if (outcome === 'invalid') toast('error', failure.message);
+          else {
+            toast('error', outcome === 'stock' ? '商品库存不足，请核对已有订单'
+              : outcome === 'price' ? '价格已更新，请核对新报价' : '商品已不可用，请刷新');
+            onSoldOut();
+          }
+        } else {
+          toast('error', outcome === 'mismatch' || outcome === 'closed'
+            ? '原订单信息有变化，请先在订单中心恢复原订单'
+            : '下单结果待确认。可在订单中心恢复，或用相同信息重试');
+        }
+      } finally {
+        window.dispatchEvent(new Event('orders:changed'));
+      }
+    };
+    try {
+      if (navigator.locks) {
+        await navigator.locks.request(`checkout:${TENANT_ID}:${product.id}`, { ifAvailable: true }, async (lock) => {
+          if (lock) await submit();
+          else toast('info', '另一个窗口正在提交该商品，请在订单中心核对');
+        });
+      } else {
+        await submit();
+      }
+    } catch {
+      toast('error', '请先核对订单中心的提交结果');
+    } finally {
+      submittingRef.current = false;
+      checkoutMutation.reset();
     }
   };
 
@@ -147,7 +198,7 @@ export default function CheckoutDrawer({
         <div className="flex items-center justify-between px-5 pb-1 pt-4">
           <div className="flex items-center gap-2">
             <Zap size={17} className="text-amber-500" />
-            <h2 id="checkout-title" className="text-[16px] font-extrabold text-slate-800">确认抢购</h2>
+            <h2 id="checkout-title" className="text-[16px] font-extrabold text-slate-800">确认订单</h2>
           </div>
           <button
             type="button"
@@ -164,13 +215,13 @@ export default function CheckoutDrawer({
           <span className="h-14 w-14 shrink-0 overflow-hidden rounded-xl"><ProductVisual product={product} compact /></span>
           <div className="min-w-0 flex-1">
             <p className="line-clamp-1 text-[14px] font-bold text-slate-800">{product.spuName}</p>
-            <p className="mt-0.5 text-[11px] text-slate-400">于庄合作社直发 · 数量 1</p>
+            <p className="mt-0.5 text-[11px] text-slate-400">购买数量 1</p>
             <Price value={product.price} />
           </div>
         </div>
 
         {/* 收货表单 */}
-        <form onSubmit={handleSubmit} className="mt-3 space-y-3 px-5 pb-2">
+        <form autoComplete="off" onSubmit={handleSubmit} className="mt-3 space-y-3 px-5 pb-2">
           <div>
             <div className="flex items-center justify-between">
               <label htmlFor="receiver-name" className="mb-1 block text-[12px] font-semibold text-slate-600">收货人 <span className="text-red-500">*</span></label>
@@ -235,7 +286,7 @@ export default function CheckoutDrawer({
 
           <div className="flex items-center gap-1.5 rounded-xl bg-slate-50 px-3 py-2 text-[11px] text-slate-400">
             <ShieldCheck size={13} className="shrink-0 text-green-600" />
-            产地合作社直发 · 订单信息已加密保护
+            请核对收货信息，勿向他人透露订单查询凭证
           </div>
 
           {/* 提交按钮：idle → submitting(抢购中…) → 成功/失败 */}
@@ -247,21 +298,21 @@ export default function CheckoutDrawer({
             {submitting ? (
               <>
                 <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
-                抢购中…
+                  正在提交…
               </>
             ) : (
               <>
                 <Zap size={16} />
-                立即抢购 ¥{Number(product.price).toFixed(2)}
+                提交订单 ¥{Number(product.price).toFixed(2)}
               </>
             )}
           </button>
 
           <p className="flex items-center justify-center gap-1 pb-1 text-center text-[10px] text-slate-300">
             <Truck size={11} className="text-green-400" />
-            提交即表示同意《助农专场购买须知》
+            具体配送进度请在订单中心查看
             <MapPin size={11} className="ml-1 text-green-400" />
-            演示收货地址一键填充
+            {DEMO_MODE ? '仅供演示' : '请核对收货地址'}
           </p>
         </form>
       </div>

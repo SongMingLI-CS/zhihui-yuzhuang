@@ -24,11 +24,8 @@ export default defineConfig({
       workbox: {
         navigateFallback: '/h5/index.html',
         globPatterns: ['**/*.{js,css,html,svg,woff2}'],
-        runtimeCaching: [{
-          urlPattern: /\/api\/v1\/products(?:\/.*)?$/,
-          handler: 'NetworkFirst',
-          options: { cacheName: 'yuzhuang-products', networkTimeoutSeconds: 4, expiration: { maxEntries: 20, maxAgeSeconds: 86400 } },
-        }],
+        // API responses depend on the shop header. Never reuse a cached price or tenant catalog.
+        runtimeCaching: [],
       },
     }),
   ],

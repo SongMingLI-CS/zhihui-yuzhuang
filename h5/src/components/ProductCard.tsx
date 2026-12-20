@@ -38,7 +38,7 @@ export default function ProductCard({ product, index, onBuy }: ProductCardProps)
       className="animate-fade-in overflow-hidden rounded-[20px] border border-green-950/[0.07] bg-white shadow-[0_12px_32px_rgba(36,71,46,.07)]"
       style={{ animationDelay: `${Math.min(index, 6) * 70}ms` }}
     >
-      {/* 商品图：后端 imageUrl 为演示占位域名，加载失败回退 emoji 底图 */}
+      {/* 商品示意图 */}
       <div className="relative aspect-[5/3] w-full overflow-hidden bg-gradient-to-br from-green-50 via-emerald-50 to-amber-50">
         <ProductVisual product={product} />
         {soldOut && (
@@ -64,7 +64,7 @@ export default function ProductCard({ product, index, onBuy }: ProductCardProps)
 
         <h3 className="mt-2 line-clamp-1 text-[15px] font-bold text-slate-800">{product.spuName}</h3>
         <p className="mt-1 line-clamp-2 min-h-[34px] text-[12px] leading-relaxed text-slate-500">
-          {product.description || '产地合作社直供 · 助力乡村振兴'}
+          {product.description || '商品示意图，详见商家登记资料'}
         </p>
 
         <div className="mt-2.5 flex items-center justify-between">
@@ -89,7 +89,7 @@ export default function ProductCard({ product, index, onBuy }: ProductCardProps)
           className="mt-3 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl bg-green-700 py-2.5 text-[14px] font-bold text-white shadow-[0_8px_18px_rgba(21,128,61,.16)] transition hover:bg-green-800 active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none"
         >
           {soldOut ? <ShoppingBag size={15} /> : <Zap size={15} />}
-          {soldOut ? '已抢光' : '立即抢购'}
+          {soldOut ? '已售罄' : '立即下单'}
         </button>
       </div>
     </article>

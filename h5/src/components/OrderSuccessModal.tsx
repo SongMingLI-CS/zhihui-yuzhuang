@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import { Check, Clock3, PackageCheck, ShieldCheck, Truck, X } from 'lucide-react';
+import { Check, Clock3, X } from 'lucide-react';
 import type { OrderCheckoutResponse, Product } from '../types/api';
 import { useCountdown } from '../hooks/useCountdown';
 import { formatClock } from '../lib/format';
@@ -21,7 +21,7 @@ const CONFETTI_COLORS = [
   '#0ea5e9',
 ];
 
-/** 抢购成功庆祝弹窗：彩带 + 订单号 + 支付时限倒计时 + 直发须知 */
+/** 下单回执和库存保留时限。 */
 export default function OrderSuccessModal({
   data,
   onClose,
@@ -114,9 +114,9 @@ export default function OrderSuccessModal({
             <span className="mx-auto grid h-16 w-16 place-items-center rounded-full bg-gradient-to-br from-emerald-500 to-green-600 text-white shadow-lg shadow-emerald-500/30">
               <Check size={32} strokeWidth={3} />
             </span>
-            <h2 id="order-success-title" className="mt-3 text-[22px] font-extrabold text-slate-800">抢购成功！</h2>
+            <h2 id="order-success-title" className="mt-3 text-[22px] font-extrabold text-slate-800">{resp.replayed ? '已找回原订单' : '订单已提交'}</h2>
             <p className="mt-1 text-[12px] text-slate-500">
-              「{product.spuName}」已为你锁定
+            「{product.spuName}」{resp.status === 'STOCK_CONFIRMED' ? '库存已锁定' : '请核对订单中心状态'}
             </p>
           </div>
 
@@ -135,7 +135,7 @@ export default function OrderSuccessModal({
               {resp.orderNo}
             </p>
             <div className="mt-3 flex items-center justify-between border-t border-dashed border-green-200 pt-3">
-              <span className="text-[12px] text-slate-500">实付金额</span>
+              <span className="text-[12px] text-slate-500">订单金额</span>
               <Price value={resp.totalAmount} big />
             </div>
           </div>
@@ -143,31 +143,15 @@ export default function OrderSuccessModal({
           <div className="mx-5 mt-3 flex items-center gap-2 rounded-2xl bg-amber-50 px-4 py-3 ring-1 ring-amber-100">
             <Clock3 size={15} className="shrink-0 text-amber-500" />
             <p className="text-[11px] leading-snug text-amber-700">
-              {expired || resp.expireTime == null ? (
-                '订单支付窗口已结束，超时未支付将自动取消'
-              ) : (
-                <>
-                  请在 <span className="font-digit font-bold">{formatClock(parts)}</span> 内完成支付，
-                  超时自动取消
-                </>
-              )}
+              {resp.status !== 'STOCK_CONFIRMED' || resp.expireTime == null
+                ? '请在订单中心查看当前订单状态。'
+                : expired
+                  ? '库存保留期限已到，请刷新订单中心核对关单结果。'
+                  : <>库存保留时间约为 <strong>{formatClock(parts)}</strong>。本页不收款，超时未入账的订单将由系统关单。</>}
             </p>
           </div>
 
-          <div className="mx-5 mt-4 flex justify-center gap-3 pb-5 text-[10px] text-slate-400">
-            <span className="flex items-center gap-1">
-              <Truck size={11} />
-              产地直发
-            </span>
-            <span className="flex items-center gap-1">
-              <PackageCheck size={11} />
-              合作社直发
-            </span>
-            <span className="flex items-center gap-1">
-              <ShieldCheck size={11} />
-              资质认证
-            </span>
-          </div>
+        <p className="mx-5 mb-4 mt-3 text-xs leading-5 text-slate-600">本机保留查单和取消凭证。使用共用设备时，请先妥善保存凭证，再到订单中心清除此店记录。</p>
 
           <button
             type="button"

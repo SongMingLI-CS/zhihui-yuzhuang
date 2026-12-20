@@ -23,8 +23,9 @@ export interface Product {
   stock: number;
   status: string;
   tenantId: string;
-  description: string;
-  imageUrl: string;
+  description?: string | null;
+  imageUrl?: string | null;
+  version: number;
   /** 阶段 C 扩展：分类 / 单位 / 产地 / 详情 / 库存预警阈值 */
   category?: string | null;
   unit?: string | null;
@@ -54,6 +55,7 @@ export interface OrderCheckoutRequest {
   remark?: string;
   items: OrderItemRequest[];
   receiverAddress: ReceiverAddress;
+  recoveryToken?: string;
 }
 
 export interface OrderCheckoutResponse {
@@ -61,6 +63,7 @@ export interface OrderCheckoutResponse {
   totalAmount: number;
   status: string;
   expireTime: number | null;
+  replayed?: boolean;
   /**
    * 本人订单查询凭证（仅下单响应返回一次）。
    *
@@ -117,6 +120,11 @@ export interface AgriQARequest {
 }
 
 export interface Citation {
+  contentSha256: string;
+  validFrom?: string | null;
+  validUntil?: string | null;
+  tenantId: string;
+  version: number;
   docTitle: string;
   pageNumber?: number | null;
   chunkText: string;
@@ -124,6 +132,7 @@ export interface Citation {
 }
 
 export interface AgriQAResponse {
+  mode: 'generated' | 'evidence_only' | 'refused';
   answer: string;
   disclaimer?: string | null;
   citations: Citation[];

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Bot, Loader2, MessageCircle, Send, Sparkles, X } from 'lucide-react';
-import type { Citation } from '../types/api';
+import type { AgriQAResponse, Citation } from '../types/api';
 import { askAgriStreaming, toApiError } from '../lib/http';
 import { AGRI_QUICK_QUESTIONS } from '../config';
 import { useToast } from './Toast';
@@ -9,6 +9,8 @@ interface QAExchange {
   role: 'user' | 'ai';
   text: string;
   citations?: Citation[];
+  mode?: AgriQAResponse['mode'];
+  disclaimer?: string | null;
 }
 
 function genSessionId(): string {
@@ -72,13 +74,17 @@ export default function AgriQA() {
     const answerIndex = messages.length + 1;
     setMessages((prev) => [...prev, { role: 'ai', text: '', citations: [] }]);
     try {
-      await askAgriStreaming({ question, sessionId }, {
+      const data = await askAgriStreaming({ question, sessionId }, {
         onToken: (token) => setMessages((prev) => prev.map((message, index) => index === answerIndex ? { ...message, text: message.text + token } : message)),
         onCitations: (citations) => setMessages((prev) => prev.map((message, index) => index === answerIndex ? { ...message, citations } : message)),
       });
+      setMessages((prev) => prev.map((message, index) => index === answerIndex
+        ? { ...message, mode: data.mode, disclaimer: data.disclaimer } : message));
     } catch (err) {
       const apiErr = toApiError(err);
-      toast('error', apiErr.message || 'AI 农技服务暂时不可用，请稍后再试');
+      setMessages((prev) => prev.map((message, index) => index === answerIndex
+        ? { ...message, text: '本次未取得可用答复，请稍后重试。', citations: [] } : message));
+      toast('error', apiErr.message || 'AI 农技服务暂时不可用，请稍后重试');
     } finally {
       setLoading(false);
     }
@@ -94,7 +100,8 @@ export default function AgriQA() {
           ref={triggerRef}
           type="button"
           onClick={toggleOpen}
-          className="fixed bottom-[calc(env(safe-area-inset-bottom)+18px)] right-4 z-[60] flex items-center gap-2 rounded-full bg-gradient-to-r from-green-700 to-emerald-600 py-2 pl-2 pr-3.5 text-white shadow-xl shadow-green-800/30 active:scale-95"
+          aria-label="农技咨询"
+          className="fixed bottom-[calc(env(safe-area-inset-bottom)+18px)] right-4 z-[60] flex items-center gap-2 rounded-full bg-gradient-to-r from-green-700 to-emerald-600 p-2 sm:pr-3.5 text-white shadow-xl shadow-green-800/30 active:scale-95"
         >
           <span className="relative grid h-9 w-9 place-items-center rounded-full bg-white/15 ring-1 ring-white/25">
             <Bot size={20} />
@@ -102,8 +109,8 @@ export default function AgriQA() {
               AI
             </span>
           </span>
-          <span className="text-[13px] font-bold leading-none">豫农智汇</span>
-          <span className="rounded bg-white/20 px-1.5 py-0.5 text-[9px] font-medium text-green-50">
+          <span className="hidden text-[13px] font-bold leading-none sm:inline">豫农智汇</span>
+          <span className="hidden rounded bg-white/20 sm:inline px-1.5 py-0.5 text-[9px] font-medium text-green-50">
             农技咨询
           </span>
         </button>
@@ -178,20 +185,29 @@ export default function AgriQA() {
                         {m.text}
                       </div>
 
-                      {m.citations && m.citations.length > 0 && (
+                          {m.mode && <p className="text-xs text-slate-500">
+                            {m.mode === 'generated' ? 'AI 选取原句，请核对出处' : m.mode === 'evidence_only' ? '仅展示检索资料' : '缺少可用依据'}
+                          </p>}
+                          {m.disclaimer && <p className="text-xs text-slate-500">{m.disclaimer}</p>}
+                          {m.citations && m.citations.length > 0 && (
                         <div className="rounded-2xl bg-amber-50/80 p-3 ring-1 ring-amber-100">
-                          <p className="text-[10px] font-semibold text-amber-600">参考资料（防幻觉溯源）</p>
+                          <p className="text-[10px] font-semibold text-amber-600">参考资料</p>
                           <div className="mt-1.5 space-y-1.5">
                             {m.citations.map((c, j) => (
                               <div key={j} className="text-[11px] leading-snug text-slate-500">
                                 <span className="font-semibold text-slate-600">
-                                  {c.docTitle}
+                                    [{j + 1}] {c.docTitle} · v{c.version} · {c.tenantId === 'global' ? '公共库' : '本租户'}
                                   {c.pageNumber != null ? ` P${c.pageNumber}` : ''}
                                 </span>
                                 <span className="ml-1 text-amber-500">
-                                  相关度 {Math.round(c.similarityScore * 100)}%
+                                    检索得分 {Number(c.similarityScore).toFixed(3)}
                                 </span>
-                                <p className="mt-0.5 line-clamp-2 text-slate-400">{c.chunkText}</p>
+                                <details className="mt-1 text-slate-600">
+                                  <summary className="cursor-pointer">展开依据 {j + 1} 的原文</summary>
+                                  {c.validUntil && <p>有效期 {c.validFrom} 至 {c.validUntil}</p>}
+                                  <p className="whitespace-pre-wrap break-words">{c.chunkText}</p>
+                                  <p className="break-all">SHA-256 {c.contentSha256}</p>
+                                </details>
                               </div>
                             ))}
                           </div>

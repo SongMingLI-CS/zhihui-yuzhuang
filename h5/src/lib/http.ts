@@ -1,5 +1,7 @@
+import { csrfForGateway } from './csrf';
 import axios, { type AxiosResponse } from 'axios';
-import { AI_BASE, API_BASE, AI_STREAMING_ENABLED, ORDER_CREDENTIALS_KEY, TENANT_ID } from '../config';
+import { AI_BASE, API_BASE, ORDER_CREDENTIALS_KEY, TENANT_ID } from '../config';
+import { credentialKey } from './intent';
 import type {
   AgriQARequest,
   AgriQAResponse,
@@ -27,22 +29,21 @@ export class ApiError extends Error {
 }
 
 const http = axios.create({ timeout: 20000 });
-const ACCESS_TOKEN_KEY = 'yuzhuang.access_token';
-
-export function setAccessToken(token: string | null): void {
-  if (token) localStorage.setItem(ACCESS_TOKEN_KEY, token);
-  else localStorage.removeItem(ACCESS_TOKEN_KEY);
+// The H5 has no sign-in endpoint. It never reads a stored bearer token.
+if (typeof window !== 'undefined') {
+  try { window.localStorage.removeItem('yuzhuang.access_token'); } catch { /* private mode */ }
 }
 
-function getAccessToken(): string | null {
-  return typeof window === 'undefined' ? null : localStorage.getItem(ACCESS_TOKEN_KEY);
-}
-
-// 全量请求注入多租户标识（契约 Header X-Tenant-Id）
 http.interceptors.request.use((config) => {
   config.headers.set('X-Tenant-Id', TENANT_ID);
-  const token = getAccessToken();
-  if (token) config.headers.set('Authorization', `Bearer ${token}`);
+  if (typeof window !== 'undefined') {
+    const url = config.url ?? '';
+    if (new URL(url, window.location.href).origin !== window.location.origin) {
+      throw new ApiError('请使用同源网关访问订单和问答服务');
+    }
+    const proof = csrfForGateway(url, config.method ?? 'GET', window.location.origin, document.cookie);
+    if (proof) config.headers.set('X-CSRF-Token', proof);
+  }
   return config;
 });
 
@@ -91,7 +92,7 @@ export async function checkoutOrder(
     `${API_BASE}/orders/checkout`,
     payload,
     {
-      // 秒杀防重复提交：由前端 crypto.randomUUID() 生成
+      // One opaque purchase ID is retained across an interrupted response.
       headers: { 'X-Idempotency-Key': idempotencyKey },
       timeout: 20000,
     },
@@ -101,33 +102,59 @@ export async function checkoutOrder(
 
 /* ===================== 本人订单查询/取消（匿名，凭证鉴权） ===================== */
 
+const currentStoreKey = credentialKey(ORDER_CREDENTIALS_KEY, TENANT_ID);
+
+/** A legacy proof is accessed only on explicit request for an exact order number. */
+export function legacyProof(orderNo: string): string | null {
+  try {
+    const items = JSON.parse(window.localStorage.getItem(ORDER_CREDENTIALS_KEY) ?? '{}');
+    if (items && !Array.isArray(items) && Object.prototype.hasOwnProperty.call(items, orderNo)
+        && typeof items[orderNo] === 'string' && /^[A-Za-z0-9_-]{32}$/.test(items[orderNo])) {
+      return items[orderNo];
+    }
+  } catch { /* Never infer a different store from unreadable legacy data. */ }
+  return null;
+}
+
 /**
- * 本地保存下单返回的查询凭证（仅存订单号与凭证，不含任何个人敏感信息）。
+ * 本地保存下单返回的查询凭证（凭证可用于取消，按敏感信息处理）。
  *
  * 凭证只用于本人订单查询/取消；服务端仅保存其 PBKDF2 哈希，无法反查。
  */
-export function saveOrderCredential(orderNo: string, queryToken?: string | null): void {
-  if (!orderNo || !queryToken || typeof window === 'undefined') return;
+export function saveOrderCredential(orderNo: string, queryToken?: string | null): boolean {
+  if (!orderNo || !queryToken || typeof window === 'undefined') return false;
   try {
-    const raw = window.localStorage.getItem(ORDER_CREDENTIALS_KEY);
+    const raw = window.localStorage.getItem(currentStoreKey);
     const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return false;
+    delete map[orderNo];
     map[orderNo] = queryToken;
-    // 仅保留最近 20 笔，避免本地无限增长
-    const entries = Object.entries(map).slice(-20);
-    window.localStorage.setItem(ORDER_CREDENTIALS_KEY, JSON.stringify(Object.fromEntries(entries)));
+    const recent = Object.fromEntries(Object.entries(map).slice(-20));
+    window.localStorage.setItem(currentStoreKey, JSON.stringify(recent));
+    return listOrderCredentials().some((item) => item.orderNo === orderNo && item.queryToken === queryToken);
   } catch {
-    // 本地存储不可用（隐私模式）时静默降级，用户仍可手动输入凭证
+    return false;
   }
+}
+
+export async function recoverGuestOrder(intent: { idempotencyKey: string; recoveryToken: string }) {
+  const res = await http.post<ApiResponse<GuestOrderLookupResponse>>(
+    `${API_BASE}/orders/guest/recover`,
+    { idempotencyKey: intent.idempotencyKey, recoveryToken: intent.recoveryToken },
+    { timeout: 15000 },
+  );
+  return unwrap(res);
 }
 
 /** 读取本地已保存的订单凭证（订单号 → 凭证，倒序）。 */
 export function listOrderCredentials(): Array<{ orderNo: string; queryToken: string }> {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(ORDER_CREDENTIALS_KEY);
+    const raw = window.localStorage.getItem(currentStoreKey);
     if (!raw) return [];
     const map = JSON.parse(raw) as Record<string, string>;
     return Object.entries(map)
+      .filter(([no, proof]) => no.length > 0 && typeof proof === 'string' && proof.length > 0)
       .map(([orderNo, queryToken]) => ({ orderNo, queryToken }))
       .reverse();
   } catch {
@@ -136,20 +163,24 @@ export function listOrderCredentials(): Array<{ orderNo: string; queryToken: str
 }
 
 /** 删除本地保存的订单凭证（如用户清理记录）。 */
-export function removeOrderCredential(orderNo: string): void {
-  if (typeof window === 'undefined') return;
+export function removeOrderCredential(orderNo: string, legacy = false): boolean {
+  const key = legacy ? ORDER_CREDENTIALS_KEY : currentStoreKey;
+  if (typeof window === 'undefined') return false;
   try {
-    const raw = window.localStorage.getItem(ORDER_CREDENTIALS_KEY);
-    if (!raw) return;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return true;
     const map = JSON.parse(raw) as Record<string, string>;
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return false;
     delete map[orderNo];
-    window.localStorage.setItem(ORDER_CREDENTIALS_KEY, JSON.stringify(map));
+    window.localStorage.setItem(key, JSON.stringify(map));
+    const saved = JSON.parse(window.localStorage.getItem(key) ?? '{}');
+    return !Object.prototype.hasOwnProperty.call(saved, orderNo);
   } catch {
-    // ignore
+    return false;
   }
 }
 
-/** 本人订单查询（需订单号 + 一次性查询凭证；返回脱敏状态）。 */
+/** 本人订单查询（需订单号 + 查询凭证；返回脱敏状态）。 */
 export async function lookupGuestOrder(
   payload: GuestOrderLookupRequest,
 ): Promise<GuestOrderLookupResponse> {
@@ -199,34 +230,11 @@ export async function askAgriStreaming(
   payload: AgriQARequest,
   callbacks: { onToken: (token: string) => void; onCitations?: (citations: AgriQAResponse['citations']) => void; signal?: AbortSignal },
 ): Promise<AgriQAResponse> {
-  if (!AI_STREAMING_ENABLED) {
-    const data = await askAgri(payload);
-    callbacks.onToken(data.answer);
-    callbacks.onCitations?.(data.citations);
-    return data;
-  }
-  const token = getAccessToken();
-  const response = await fetch(`${AI_BASE}/qa/ask/stream`, {
-    method: 'POST', signal: callbacks.signal,
-    headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT_ID, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok || !response.body) throw new ApiError('流式问答连接失败', `HTTP_${response.status}`, response.status);
-  const reader = response.body.getReader(); const decoder = new TextDecoder();
-  let buffer = ''; let answer = ''; let citations: AgriQAResponse['citations'] = [];
-  let reading = true;
-  while (reading) {
-    const { done, value } = await reader.read(); if (done) { reading = false; continue; }
-    buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split('\n\n'); buffer = events.pop() ?? '';
-    for (const event of events) {
-      const raw = event.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('\n');
-      if (!raw || raw === '[DONE]') continue;
-      const parsed = JSON.parse(raw) as { token?: string; citations?: AgriQAResponse['citations']; message?: string };
-      if (parsed.message) throw new ApiError(parsed.message, 'STREAM_ERROR');
-      if (parsed.token) { answer += parsed.token; callbacks.onToken(parsed.token); }
-      if (parsed.citations) { citations = parsed.citations; callbacks.onCitations?.(citations); }
-    }
-  }
-  return { answer, citations };
+  // The service currently exposes a validated JSON response only.
+  if (callbacks.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const data = await askAgri(payload);
+  if (callbacks.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  callbacks.onToken(data.answer);
+  callbacks.onCitations?.(data.citations);
+  return data;
 }
