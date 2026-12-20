@@ -1,39 +1,12 @@
-# 压测脚本（k6）
+# 下单与重放验收
 
-> 目标：让「下单幂等 / 防超卖 / 限流」可重复验证，并且**只陈述实测结果**。
-> 本项目未在开发机跑过压测，因此文档中**不提供任何吞吐量数字**。
+仅适用于一次性隔离测试店铺。脚本会实际占用库存并留下订单。每轮使用新 RUN_ID，确认没有其他写入、超时回补、登录态或跨店干扰。原来的登录压力探针与库存判断相互干扰，已从交易验证中拆出。该脚本不提供限流结论。没有运行 k6 前不得引用性能数据。
 
-## 前置
+离线执行 `node scripts/loadtest/test_contract.mjs` 检查纯函数。隔离环境具备 k6 时再指定 BASE_URL、TENANT_ID、SKU_ID、STOCK、UNIT_PRICE、RUN_ID 运行 `k6 run scripts/loadtest/checkout.js`。STOCK 和 UNIT_PRICE 必须取本轮夹具初值。STOCK 至少为 2。RATE、吞吐和延时预算需在目标环境单独定义。
 
-```bash
-docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
-# 确认商品可见（决定用哪个 SKU_ID）
-curl -s "http://localhost/api/v1/products" -H "X-Tenant-Id: tenant_yuzhuang_001" | head
-```
+1. setup 按商品详情核验初始库存与单价，使用新购买标识提交一件，要求返回新单且库存恰减一。
+2. 二十个用户并发重放已提交标识，每次都应返回同一订单号且 replayed 为真。它验证已提交重放，不证明首次并发竞争。
+3. 三十个用户发起合计三倍初始库存的独立单件请求。仅允许新建或明确售罄。新建数必须恰为初始库存减一。错误码、限流、缺字段、重放混入和全部售罄都会使验收失败。
+4. 结束时同一商品库存必须归零。检查 k6 退出码与 summary.ok，两者都必须通过。checkout_latency_ms 的 P95 包含下单、重放和售罄应答，不代表单一成功路径。保存本轮测试条件及服务端脱敏汇总，另核订单唯一性、明细数量、事件和库存守恒。
 
-## 运行
-
-```bash
-# 需要先安装 k6：https://k6.io/docs/get-started/installation/
-k6 run -e BASE_URL=http://localhost -e SKU_ID=1001 -e STOCK=50 \
-       -e RUN_ID=$(date +%s) scripts/loadtest/checkout.js
-```
-
-参数：
-
-| 变量 | 含义 | 默认 |
-|---|---|---|
-| `BASE_URL` | 网关地址 | `http://localhost` |
-| `SKU_ID` | 被抢购的 SKU 主键（取 `/api/v1/products` 的 `id`） | `1001` |
-| `STOCK` | 该 SKU 当前库存（用于防超卖判定） | `50` |
-| `TENANT_ID` | 下单租户 | `tenant_yuzhuang_001` |
-| `RUN_ID` | 幂等键前缀（避免跨轮复用） | `run1` |
-
-## 判定标准
-
-1. **幂等**：同一 `X-Idempotency-Key` 的第二次请求不得因为「重复扣库存」而返回 `B2001`（应幂等回放）。
-2. **防超卖**：`下单成功数 ≤ STOCK`；若 `成功数 > STOCK` 则脚本在 summary 中标记 ❌。
-3. **限流**：登录端点高频请求应出现 `429`（网关 `limit_req` 生效）；若全为 200/401 而无 429，说明网关限流未生效。
-
-> 注意：压测会真实写入订单与扣减库存。请在**演示/测试环境**执行，跑完后可用
-> `scripts/restore_db.sh` 恢复，或在 k6 结束后按需取消测试订单。
+如果环境只允许低频访问，应在约定的测试条件下单独做网关容量验证。不要把限流当作售罄，或对生产运行此脚本。

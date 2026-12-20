@@ -1,5 +1,7 @@
 # ai-service · FastAPI 大模型与 RAG 服务
 
+> 本文包含历史设计。当前可交付范围、依赖、迁移和授权边界见[本地验收与版本边界](../docs/LOCAL_VALIDATION.md)。涉及额外终端或外部服务的设想需另行验证。
+
 提供 RAG 检索问答（农技/政策）、知识库管理与 DeepSeek 多智能体营销能力，
 与高并发业务后端（`backend/`）解耦、独立伸缩。
 详细设计见 [`docs/architecture.md`](../docs/architecture.md) 第 5 节。

@@ -1,5 +1,7 @@
 # backend · Spring Boot 高并发业务后端
 
+> 本文包含历史设计。当前可交付范围、依赖、迁移和授权边界见[本地验收与版本边界](../docs/LOCAL_VALIDATION.md)。涉及额外终端或外部服务的设想需另行验证。
+
 承载用户、商品、订单、库存等核心业务，作为三端与渠道订单的**聚合调度中台**。
 详细设计见 [`docs/architecture.md`](../docs/architecture.md) 第 4 节。
 
