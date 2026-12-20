@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -79,7 +80,7 @@ public class GovScopeService {
         boolean all = false;
         Set<String> tenantIds = new LinkedHashSet<>();
         for (GovScope scope : scopes) {
-            String type = scope.getScopeType() == null ? "" : scope.getScopeType().toUpperCase();
+            String type = scope.getScopeType() == null ? "" : scope.getScopeType().toUpperCase(Locale.ROOT);
             String value = scope.getScopeValue();
             switch (type) {
                 case SCOPE_ALL -> all |= "*".equals(value);
@@ -88,7 +89,7 @@ public class GovScopeService {
                         tenantIds.add(value.trim());
                     }
                 }
-                case SCOPE_REGION -> tenantIds.addAll(tenantsByRegion(value));
+                case SCOPE_REGION -> tenantIds.addAll(regionMembers(tenantMapper, value));
                 default -> { /* 未知范围类型忽略 */ }
             }
         }
@@ -110,20 +111,28 @@ public class GovScopeService {
         return Set.copyOf(ids);
     }
 
-    /** 按区域解析租户集合（region 或 parent_region 命中）。 */
-    private Set<String> tenantsByRegion(String region) {
-        Set<String> result = new LinkedHashSet<>();
-        if (region == null || region.isBlank()) {
-            return result;
+    /**
+     * V5 没有独立区划表。区域必须有唯一的业务租户作为直接登记点。
+     * 仅凭多个租户的同名地点或孤立的上级名称，无法判断属于哪个行政区。
+     * 即使其中一户已停用，也不能把其旧授权自动移交给同名租户。
+     * 条件不满足时仅保留显式 TENANT 等独立授权。授予和每次读取共用此判断。
+     */
+    public static Set<String> regionMembers(TenantMapper mapper, String region) {
+        if (region == null || region.isBlank() || "*".equals(region) || !region.equals(region.strip())) {
+            return Set.of();
         }
-        String value = region.trim();
-        List<Tenant> tenants = tenantMapper.selectList(new LambdaQueryWrapper<Tenant>()
-                .eq(Tenant::getStatus, "ACTIVE")
+        List<Tenant> matches = mapper.selectList(new LambdaQueryWrapper<Tenant>()
+                .select(Tenant::getTenantId, Tenant::getStatus, Tenant::getRegion, Tenant::getParentRegion)
                 .ne(Tenant::getTenantType, "PLATFORM")
                 .ne(Tenant::getTenantId, "global")
-                .and(q -> q.eq(Tenant::getParentRegion, value).or().eq(Tenant::getRegion, value)));
-        for (Tenant tenant : tenants) {
-            result.add(tenant.getTenantId());
+                .and(q -> q.eq(Tenant::getRegion, region).or().eq(Tenant::getParentRegion, region)));
+        List<Tenant> anchors = matches.stream().filter(t -> region.equals(t.getRegion())).toList();
+        if (anchors.size() != 1 || !"ACTIVE".equals(anchors.get(0).getStatus())) {
+            return Set.of();
+        }
+        Set<String> result = new LinkedHashSet<>();
+        for (Tenant tenant : matches) {
+            if ("ACTIVE".equals(tenant.getStatus())) result.add(tenant.getTenantId());
         }
         return result;
     }

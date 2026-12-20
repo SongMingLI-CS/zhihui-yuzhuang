@@ -21,6 +21,7 @@ import com.yuzhuang.common.enums.ResultCode;
 import com.yuzhuang.common.exception.BusinessException;
 import com.yuzhuang.gov.entity.GovScope;
 import com.yuzhuang.gov.mapper.GovScopeMapper;
+import com.yuzhuang.gov.service.GovScopeService;
 import com.yuzhuang.tenant.entity.Tenant;
 import com.yuzhuang.tenant.mapper.TenantMapper;
 import org.springframework.dao.DuplicateKeyException;
@@ -198,11 +199,14 @@ public class PlatformAdminServiceImpl implements PlatformAdminService {
             if (!"*".equals(scopeValue)) {
                 throw new BusinessException(ResultCode.PARAM_ERROR, "全部范围须明确填写 *");
             }
+        } else if ("REGION".equals(scopeType)) {
+            if (GovScopeService.regionMembers(tenantMapper, scopeValue).isEmpty()) {
+                throw new BusinessException(ResultCode.PARAM_ERROR, "区域归属不明确，请核对后按租户授权");
+            }
         } else {
             var candidates = new LambdaQueryWrapper<Tenant>().eq(Tenant::getStatus, STATUS_ACTIVE)
-                    .ne(Tenant::getTenantType, "PLATFORM").ne(Tenant::getTenantId, "global");
-            if ("TENANT".equals(scopeType)) candidates.eq(Tenant::getTenantId, scopeValue);
-            else candidates.and(q -> q.eq(Tenant::getRegion, scopeValue).or().eq(Tenant::getParentRegion, scopeValue));
+                    .ne(Tenant::getTenantType, "PLATFORM").ne(Tenant::getTenantId, "global")
+                    .eq(Tenant::getTenantId, scopeValue);
             if (scopeValue.isEmpty() || "*".equals(scopeValue) || tenantMapper.selectCount(candidates) == 0) {
                 throw new BusinessException(ResultCode.PARAM_ERROR, "未找到匹配的启用业务租户");
             }

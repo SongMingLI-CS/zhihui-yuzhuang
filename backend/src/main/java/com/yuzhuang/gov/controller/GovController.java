@@ -22,7 +22,6 @@ import org.springframework.web.bind.annotation.RestController;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Map;
 
@@ -39,8 +38,6 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/v1/gov")
 public class GovController {
-
-    private static final DateTimeFormatter CSV_TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private final GovSummaryService govSummaryService;
     private final GovScopeService govScopeService;
@@ -78,6 +75,10 @@ public class GovController {
             throw new BusinessException(ResultCode.PARAM_ERROR, "只支持导出当前账号的全部授权范围");
         }
         GovSummaryResponse summary = govSummaryService.summary(AuthContext.require());
+        if (!summary.getScope().isAll() && summary.getScope().getTenantCount() == 0) {
+            auditService.record("GOV_EXPORT", "GOV_SUMMARY", "all", "无可导出范围", false);
+            throw new BusinessException(ResultCode.FORBIDDEN, "没有可导出的授权范围");
+        }
         StringBuilder csv = new StringBuilder();
         // UTF-8 BOM：便于 Excel 正确识别中文
         csv.append('\uFEFF');
@@ -85,31 +86,46 @@ public class GovController {
         csv.append(escape(summary.getScope().isAll() ? "全域授权" : "指定范围")).append(',')
                 .append(summary.getScope().getTenantCount()).append(',')
                 .append(escape(summary.getScope().getDescription())).append(',')
-                .append(CSV_TS.format(Instant.ofEpochMilli(summary.getSnapshotAt()).atZone(ZoneId.systemDefault()))).append(',')
+                .append(Instant.ofEpochMilli(summary.getSnapshotAt())).append(',')
                 .append(escape(summary.getMetrics().getVersion())).append('\n');
 
+        csv.append("业务日期,").append(escape(summary.getBusinessDate())).append('\n');
+        csv.append("业务时区,").append(escape(summary.getTimeZone())).append('\n');
+        csv.append("时间口径,").append(escape(summary.getMetrics().getTimeRange())).append('\n');
+        csv.append("件数口径,").append(escape(summary.getMetrics().getUnits())).append('\n');
         csv.append("金额口径,").append(escape(summary.getMetrics().getSalesAmount())).append('\n');
         csv.append("订单口径,").append(escape(summary.getMetrics().getOrderCount())).append('\n');
         csv.append("\n合计指标,数值\n");
         csv.append("累计订单量,").append(summary.getTotals().getTotalOrders()).append('\n');
-        csv.append("累计交易额(元),").append(summary.getTotals().getTotalSales()).append('\n');
+        csv.append("累计非取消订单金额(元),").append(summary.getTotals().getTotalSales()).append('\n');
         csv.append("今日订单量,").append(summary.getTotals().getTodayOrders()).append('\n');
-        csv.append("今日交易额(元),").append(summary.getTotals().getTodaySales()).append('\n');
+        csv.append("今日非取消订单金额(元),").append(summary.getTotals().getTodaySales()).append('\n');
+        csv.append("累计非取消件数,").append(summary.getTotals().getTotalUnits()).append('\n');
+        csv.append("今日非取消件数,").append(summary.getTotals().getTodayUnits()).append('\n');
+        csv.append("累计取消订单,").append(summary.getTotals().getCancelledCount()).append('\n');
         csv.append("待支付锁定,").append(summary.getTotals().getPendingPayOrders()).append('\n');
         csv.append("待出库订单,").append(summary.getTotals().getReadyShipOrders()).append('\n');
 
-        csv.append("\n租户,属地,累计订单,累计交易额(元),今日订单\n");
+        csv.append("\n租户编号,租户,属地,累计订单,累计非取消订单金额(元),累计非取消件数,今日订单,今日非取消订单金额(元),今日非取消件数,累计取消订单,待支付锁定,待出库订单\n");
         for (GovSummaryResponse.TenantBreakdown row : summary.getBreakdown()) {
-            csv.append(escape(row.getTenantName())).append(',')
+            csv.append(escape(row.getTenantId())).append(',')
+                    .append(escape(row.getTenantName())).append(',')
                     .append(escape(row.getRegion())).append(',')
                     .append(row.getTotalOrders()).append(',')
                     .append(row.getTotalSales()).append(',')
-                    .append(row.getTodayOrders()).append('\n');
+                    .append(row.getTotalUnits()).append(',')
+                    .append(row.getTodayOrders()).append(',')
+                    .append(row.getTodaySales()).append(',')
+                    .append(row.getTodayUnits()).append(',')
+                    .append(row.getCancelledCount()).append(',')
+                    .append(row.getPendingPayOrders()).append(',')
+                    .append(row.getReadyShipOrders()).append('\n');
         }
 
         byte[] body = csv.toString().getBytes(StandardCharsets.UTF_8);
         auditService.recordRequired("GOV_EXPORT", "GOV_SUMMARY", "all",
                 "导出 CSV，scope=" + exportScope + "，租户数=" + summary.getScope().getTenantCount()
+                        + "，版本=" + summary.getMetrics().getVersion() + "，截止=" + summary.getSnapshotAt()
                         + "，字节数=" + body.length, true);
         String filename = "gov-summary-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss")) + ".csv";
         return ResponseEntity.ok()

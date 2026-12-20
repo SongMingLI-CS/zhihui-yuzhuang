@@ -770,9 +770,24 @@ paths:
     get:
       tags: [政府治理]
       summary: 授权范围只读聚合（含快照时间、范围与统计口径元数据）
-      description: 需 JWT；仅 GOVERNMENT（按 t_gov_scope 授权范围）与 PLATFORM_ADMIN；只读且不含 PII。
+      description: |
+        仅 GOVERNMENT 和 PLATFORM_ADMIN。使用同一只读快照，排除平台与 global。
+        REGION 需要唯一且启用的直接登记点。同名冲突或只有孤立上级名称时该授权不生效。
+        按创建时间统计至 snapshotAt 之前。日期和时区见 businessDate 和 timeZone。
+        订单量含取消。金额及件数排除取消，金额含待支付和内部记账。
+        分项缺失或账据不符时整份汇总失败。
       responses:
-        '200': { description: 授权范围内的完整汇总（不含平台和 global，金额含待支付） }
+        '200':
+          description: 授权范围内的完整汇总
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/GovSummaryResponse'
         '503': { description: 部分数据不可用，拒绝返回不完整合计（C5002） }
         '403': { description: 角色无权（A1003） }
   /api/v1/gov/scope:
@@ -1186,7 +1201,7 @@ paths:
             text/csv:
               schema: { type: string }
         '400': { description: 不支持的导出范围 }
-        '403': { description: 角色无权（A1003） }
+        '403': { description: 角色无权，或非全域账号没有有效的授权店铺（A1003） }
         '503': { description: 汇总或审计失败，未提供文件 }
   /api/v1/channels/{channel}/notify:
     post:
@@ -1399,7 +1414,7 @@ paths:
               required: [scopeType, scopeValue]
               properties:
                 scopeType: { type: string, enum: [ALL, REGION, TENANT] }
-                scopeValue: { type: string, maxLength: 128, description: "ALL 必须明确填写 *。REGION 或 TENANT 必须精确命中启用的业务租户，排除 global 和 PLATFORM。" }
+                scopeValue: { type: string, maxLength: 128, description: "ALL 必须明确填写 *。TENANT 须命中启用的业务租户。REGION 只接受唯一且启用的直接登记点，拒绝重名与孤立上级，按相同规则复核已有授权。排除 global 和 PLATFORM。" }
       responses:
         '200': { description: 授权成功 }
         '409': { description: 范围已存在 }
@@ -1672,6 +1687,60 @@ components:
           type: string
 
     # 基础统一响应包
+    GovCounters:
+      type: object
+      required: [totalOrders, totalSales, totalUnits, cancelledCount, todayOrders, todaySales, todayUnits, pendingPayOrders, readyShipOrders]
+      properties:
+        totalOrders: { type: integer, format: int64 }
+        totalSales: { type: number, description: 非取消订单金额，含待支付与演示记账 }
+        totalUnits: { type: integer, format: int64, description: 非取消明细的件数 }
+        cancelledCount: { type: integer, format: int64 }
+        todayOrders: { type: integer, format: int64 }
+        todaySales: { type: number }
+        todayUnits: { type: integer, format: int64 }
+        pendingPayOrders: { type: integer, format: int64 }
+        readyShipOrders: { type: integer, format: int64 }
+    GovSummaryResponse:
+      type: object
+      required: [snapshotAt, businessDate, timeZone, scope, metrics, totals, breakdown]
+      properties:
+        snapshotAt: { type: integer, format: int64, description: 订单创建时间的毫秒上界，不含此刻 }
+        businessDate: { type: string, format: date }
+        timeZone: { type: string }
+        scope:
+          type: object
+          required: [all, tenantCount, authorizedCount, includedCount, missingCount, partial, description]
+          properties:
+            all: { type: boolean }
+            tenantCount: { type: integer }
+            authorizedCount: { type: integer }
+            includedCount: { type: integer }
+            missingCount: { type: integer, enum: [0] }
+            partial: { type: boolean, enum: [false] }
+            description: { type: string }
+        metrics:
+          type: object
+          required: [version, orderCount, salesAmount, cancelledOrders, units, timeRange]
+          properties:
+            version: { type: string, enum: ['2026.12-v3'] }
+            orderCount: { type: string }
+            salesAmount: { type: string }
+            cancelledOrders: { type: string }
+            units: { type: string }
+            timeRange: { type: string }
+        totals:
+          $ref: '#/components/schemas/GovCounters'
+        breakdown:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/GovCounters'
+              - type: object
+                required: [tenantId, tenantName]
+                properties:
+                  tenantId: { type: string }
+                  tenantName: { type: string }
+                  region: { type: string, nullable: true }
     ApiResponse:
       type: object
       required:

@@ -1,5 +1,6 @@
 package com.yuzhuang.gov.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Getter;
@@ -22,8 +23,10 @@ import java.util.List;
 @AllArgsConstructor
 public class GovSummaryResponse {
 
-    /** 快照时刻（epoch 毫秒），即数据更新时间 */
+    /** 统计区间上界（epoch 毫秒，不含此刻），所有租户共享。 */
     private long snapshotAt;
+    private String businessDate;
+    private String timeZone;
 
     /** 授权范围元数据 */
     private ScopeMeta scope;
@@ -48,6 +51,10 @@ public class GovSummaryResponse {
         private boolean all;
         /** 授权租户数 */
         private int tenantCount;
+        private int authorizedCount;
+        private int includedCount;
+        private int missingCount;
+        private boolean partial;
         /** 范围描述（用于端上明示） */
         private String description;
     }
@@ -65,6 +72,8 @@ public class GovSummaryResponse {
         private String orderCount;
         /** 取消单口径 */
         private String cancelledOrders;
+        private String units;
+        private String timeRange;
         /** 口径版本 */
         private String version;
     }
@@ -78,8 +87,11 @@ public class GovSummaryResponse {
     public static class Totals {
         private long totalOrders;
         private BigDecimal totalSales;
+        private long totalUnits;
+        private long cancelledCount;
         private long todayOrders;
         private BigDecimal todaySales;
+        private long todayUnits;
         private long pendingPayOrders;
         private long readyShipOrders;
     }
@@ -96,6 +108,14 @@ public class GovSummaryResponse {
         private String region;
         private long totalOrders;
         private BigDecimal totalSales;
+        private long totalUnits;
+        private long cancelledCount;
         private long todayOrders;
+        private BigDecimal todaySales;
+        private long todayUnits;
+        private long pendingPayOrders;
+        private long readyShipOrders;
+        @JsonIgnore
+        private long inconsistentOrders;
     }
 }

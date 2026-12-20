@@ -1,133 +1,130 @@
 package com.yuzhuang.gov.service;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.yuzhuang.audit.service.AuditService;
 import com.yuzhuang.auth.context.AuthPrincipal;
+import com.yuzhuang.auth.enums.UserRole;
 import com.yuzhuang.common.enums.ResultCode;
 import com.yuzhuang.common.exception.BusinessException;
-import com.yuzhuang.dashboard.dto.DashboardSummaryResponse;
-import com.yuzhuang.dashboard.service.DashboardService;
 import com.yuzhuang.gov.dto.GovSummaryResponse;
-import com.yuzhuang.tenant.entity.Tenant;
-import com.yuzhuang.tenant.mapper.TenantMapper;
+import com.yuzhuang.gov.mapper.GovScopeMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-/**
- * 政府治理聚合服务（阶段 D，只读）。
- *
- * <p>按 {@link GovScopeService} 解析出的授权范围汇总指定租户集合的经营指标；
- * 返回总量、分租户下钻、冻结口径说明与数据更新时间，且不含任何 PII。
- * 每次访问写审计日志（GOV_SUMMARY_VIEW）。
- */
+/** 治理报告只接受完整的授权范围快照。审计在只读事务结束后单独写入。 */
 @Service
 public class GovSummaryService {
+    private static final int BATCH_SIZE = 256;
+    private static final String METRIC_VERSION = "2026.12-v3";
 
-    /** 口径版本：变更统计定义时递增，便于端上标识。 */
-    private static final String METRIC_VERSION = "2026.12-v2";
+    private final GovScopeService scopes;
+    private final GovScopeMapper mapper;
+    private final TransactionTemplate snapshot;
+    private final AuditService audit;
+    private final Clock clock;
 
-    private final GovScopeService govScopeService;
-    private final DashboardService dashboardService;
-    private final TenantMapper tenantMapper;
-    private final AuditService auditService;
-
-    public GovSummaryService(GovScopeService govScopeService, DashboardService dashboardService,
-                             TenantMapper tenantMapper, AuditService auditService) {
-        this.govScopeService = govScopeService;
-        this.dashboardService = dashboardService;
-        this.tenantMapper = tenantMapper;
-        this.auditService = auditService;
+    @Autowired
+    public GovSummaryService(GovScopeService scopes, GovScopeMapper mapper,
+                             PlatformTransactionManager transactions, AuditService audit) {
+        this(scopes, mapper, transactions, audit, Clock.systemDefaultZone());
     }
 
-    /** 按授权范围聚合只读指标。 */
+    public GovSummaryService(GovScopeService scopes, GovScopeMapper mapper, PlatformTransactionManager transactions,
+                             AuditService audit, Clock clock) {
+        this.scopes = scopes;
+        this.mapper = mapper;
+        this.snapshot = new TransactionTemplate(transactions);
+        this.snapshot.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        this.snapshot.setReadOnly(true);
+        this.audit = audit;
+        this.clock = clock;
+    }
+
     public GovSummaryResponse summary(AuthPrincipal principal) {
-        GovScopeService.ScopeResolution scope = govScopeService.resolve(principal);
-        List<Tenant> tenants = resolveTenants(scope);
-
-        long totalOrders = 0L;
-        BigDecimal totalSales = BigDecimal.ZERO;
-        long todayOrders = 0L;
-        BigDecimal todaySales = BigDecimal.ZERO;
-        long pendingPayOrders = 0L;
-        long readyShipOrders = 0L;
-        List<GovSummaryResponse.TenantBreakdown> breakdown = new ArrayList<>(tenants.size());
-
-        for (Tenant tenant : tenants) {
-            DashboardSummaryResponse row;
-            try {
-                row = dashboardService.summary(tenant.getTenantId());
-                if (row == null || row.getTotalSales() == null || row.getTodaySales() == null) {
-                    throw new IllegalStateException("Incomplete totals");
-                }
-            } catch (RuntimeException unavailable) {
-                auditService.record("GOV_SUMMARY_VIEW", "SCOPE", String.valueOf(tenants.size()),
-                        "授权范围汇总未完成", false);
-                throw new BusinessException(ResultCode.DEPENDENT_SERVICE_ERROR, "部分租户数据暂不可用，汇总已中止");
-            }
-            totalOrders += row.getTotalOrders();
-            totalSales = totalSales.add(row.getTotalSales());
-            todayOrders += row.getTodayOrders();
-            todaySales = todaySales.add(row.getTodaySales());
-            pendingPayOrders += row.getPendingPayOrders();
-            readyShipOrders += row.getReadyShipOrders();
-            breakdown.add(GovSummaryResponse.TenantBreakdown.builder()
-                    .tenantId(tenant.getTenantId())
-                    .tenantName(tenant.getName())
-                    .region(tenant.getRegion())
-                    .totalOrders(row.getTotalOrders())
-                    .totalSales(row.getTotalSales())
-                    .todayOrders(row.getTodayOrders())
-                    .build());
+        if (principal == null || principal.getUserId() == null) {
+            throw new BusinessException(ResultCode.UNAUTHORIZED);
         }
+        if (!UserRole.PLATFORM_ADMIN.name().equals(principal.getRole())
+                && !UserRole.GOVERNMENT.name().equals(principal.getRole())) {
+            throw new BusinessException(ResultCode.FORBIDDEN);
+        }
+        GovSummaryResponse report;
+        try {
+            report = snapshot.execute(status -> aggregate(principal));
+            if (report == null) throw new IllegalStateException("Missing report");
+        } catch (RuntimeException failure) {
+            audit.record("GOV_SUMMARY_VIEW", "SCOPE", null, "授权范围汇总或对账未完成", false);
+            throw new BusinessException(ResultCode.DEPENDENT_SERVICE_ERROR, "租户数据不完整或暂不可用，汇总已中止");
+        }
+        audit.record("GOV_SUMMARY_VIEW", "SCOPE", String.valueOf(report.getScope().getIncludedCount()),
+                report.getScope().getDescription(), true);
+        return report;
+    }
 
-        String description = scope.description() + "（实际汇总 " + tenants.size() + " 个租户）";
-        auditService.record("GOV_SUMMARY_VIEW", "SCOPE", String.valueOf(tenants.size()),
-                description, true);
-
+    private GovSummaryResponse aggregate(AuthPrincipal principal) {
+        GovScopeService.ScopeResolution scope = scopes.resolve(principal);
+        long asOf = clock.millis();
+        var until = LocalDateTime.ofInstant(Instant.ofEpochMilli(asOf), clock.getZone());
+        var day = until.toLocalDate();
+        List<String> ids = scope.tenantIds().stream().sorted().toList();
+        List<GovSummaryResponse.TenantBreakdown> rows = new ArrayList<>(ids.size());
+        for (int i = 0; i < ids.size(); i += BATCH_SIZE) {
+            Set<String> batch = new HashSet<>(ids.subList(i, Math.min(i + BATCH_SIZE, ids.size())));
+            var result = mapper.reportRows(batch, day.atStartOfDay(), until);
+            Set<String> remaining = new HashSet<>(batch);
+            for (var row : result) {
+                if (!remaining.remove(row.getTenantId()) || row.getInconsistentOrders() != 0
+                        || row.getTotalSales() == null || row.getTodaySales() == null) {
+                    throw new IllegalStateException("Inconsistent report row");
+                }
+                rows.add(row);
+            }
+            if (!remaining.isEmpty()) throw new IllegalStateException("Missing report row");
+        }
+        rows.sort(Comparator.comparing(GovSummaryResponse.TenantBreakdown::getTenantId));
+        var totals = GovSummaryResponse.Totals.builder().totalSales(BigDecimal.ZERO).todaySales(BigDecimal.ZERO).build();
+        for (var row : rows) {
+            totals.setTotalOrders(Math.addExact(totals.getTotalOrders(), row.getTotalOrders()));
+            totals.setTotalSales(totals.getTotalSales().add(row.getTotalSales()));
+            totals.setTotalUnits(Math.addExact(totals.getTotalUnits(), row.getTotalUnits()));
+            totals.setTodayOrders(Math.addExact(totals.getTodayOrders(), row.getTodayOrders()));
+            totals.setTodaySales(totals.getTodaySales().add(row.getTodaySales()));
+            totals.setTodayUnits(Math.addExact(totals.getTodayUnits(), row.getTodayUnits()));
+            totals.setCancelledCount(Math.addExact(totals.getCancelledCount(), row.getCancelledCount()));
+            totals.setPendingPayOrders(Math.addExact(totals.getPendingPayOrders(), row.getPendingPayOrders()));
+            totals.setReadyShipOrders(Math.addExact(totals.getReadyShipOrders(), row.getReadyShipOrders()));
+        }
         return GovSummaryResponse.builder()
-                .snapshotAt(System.currentTimeMillis())
+                .snapshotAt(asOf)
+                .businessDate(day.toString())
+                .timeZone(clock.getZone().getId())
                 .scope(GovSummaryResponse.ScopeMeta.builder()
-                        .all(scope.all())
-                        .tenantCount(tenants.size())
-                        .description(description)
+                        .all(scope.all()).tenantCount(rows.size())
+                        .authorizedCount(ids.size()).includedCount(rows.size()).missingCount(0).partial(false)
+                        .description(scope.description() + "（已汇总 " + rows.size() + " 个租户）")
                         .build())
                 .metrics(GovSummaryResponse.MetricDefinition.builder()
-                        .salesAmount("非取消订单金额合计（含待支付，按订单创建日计入）")
-                        .orderCount("订单量 = 授权范围内全部订单数（含已取消）")
-                        .cancelledOrders("取消/超时关单单计入订单量，不计入交易额")
+                        .salesAmount("非取消订单金额合计，含待支付和模拟记账，未接入实际收款")
+                        .orderCount("按创建时间统计所有订单，含已取消，每笔只计一次")
+                        .cancelledOrders("取消及超时关闭计入订单量，排除其金额与件数")
+                        .units("非取消订单明细中的商品数量合计")
+                        .timeRange("累计统计快照时刻以前的订单，今日从业务日零点起算，不含快照时刻")
                         .version(METRIC_VERSION)
                         .build())
-                .totals(GovSummaryResponse.Totals.builder()
-                        .totalOrders(totalOrders)
-                        .totalSales(totalSales)
-                        .todayOrders(todayOrders)
-                        .todaySales(todaySales)
-                        .pendingPayOrders(pendingPayOrders)
-                        .readyShipOrders(readyShipOrders)
-                        .build())
-                .breakdown(breakdown)
+                .totals(totals)
+                .breakdown(List.copyOf(rows))
                 .build();
-    }
-
-    /** 解析授权范围内的业务租户（剔除 PLATFORM 平台租户与 global 共享目录）。 */
-    private List<Tenant> resolveTenants(GovScopeService.ScopeResolution scope) {
-        LambdaQueryWrapper<Tenant> wrapper = new LambdaQueryWrapper<Tenant>()
-                .eq(Tenant::getStatus, "ACTIVE")
-                .ne(Tenant::getTenantType, "PLATFORM")
-                .ne(Tenant::getTenantId, "global")
-                .orderByAsc(Tenant::getId);
-        Set<String> ids = new LinkedHashSet<>(scope.tenantIds());
-        if (ids.isEmpty()) return List.of();
-        wrapper.in(Tenant::getTenantId, ids);
-        List<Tenant> rows = tenantMapper.selectList(wrapper);
-        if (rows.size() != ids.size()) {
-            throw new BusinessException(ResultCode.DEPENDENT_SERVICE_ERROR, "租户范围已变化，请重试");
-        }
-        return rows;
     }
 }

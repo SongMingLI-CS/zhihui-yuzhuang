@@ -7,8 +7,6 @@ import com.yuzhuang.audit.service.impl.AuditServiceImpl;
 import com.yuzhuang.auth.context.AuthContext;
 import com.yuzhuang.auth.context.AuthPrincipal;
 import com.yuzhuang.common.exception.BusinessException;
-import com.yuzhuang.dashboard.dto.DashboardSummaryResponse;
-import com.yuzhuang.dashboard.service.DashboardService;
 import com.yuzhuang.event.dto.EventItem;
 import com.yuzhuang.event.service.EventStreamService;
 import com.yuzhuang.gov.controller.GovController;
@@ -23,7 +21,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 
@@ -34,7 +31,6 @@ import static org.mockito.Mockito.*;
 class OfflineProjectionTest {
     private final OfflineCommerceTest fixture = new OfflineCommerceTest();
     private final ObjectMapper json = new ObjectMapper();
-    private final DashboardService dashboard = mock(DashboardService.class);
     private final AuthPrincipal gov = principal("GOVERNMENT");
     private final AuthPrincipal platform = principal("PLATFORM_ADMIN");
     private TenantMapper tenants;
@@ -61,11 +57,9 @@ class OfflineProjectionTest {
         scopes = new GovScopeService(grants, tenants);
         events = new EventStreamService(fixture.events, scopes, json);
         audit = new AuditServiceImpl(fixture.db.getMapper(AuditLogMapper.class));
-        summary = new GovSummaryService(scopes, dashboard, tenants, audit);
+        summary = new GovSummaryService(scopes, grants, fixture.txManager(), audit);
         controller = new GovController(summary, scopes, audit);
         AuthContext.set(platform);
-        when(dashboard.summary(anyString())).thenReturn(DashboardSummaryResponse.builder()
-                .totalOrders(3L).totalSales(BigDecimal.TEN).todaySales(BigDecimal.ONE).build());
     }
 
     @AfterEach
@@ -132,7 +126,10 @@ class OfflineProjectionTest {
     void partialReportMustNotBeReturnedAsCompleteOrExported() {
         tenant("shop-a", "R1", null, "VILLAGE");
         tenant("shop-b", "R2", null, "VILLAGE");
-        when(dashboard.summary("shop-b")).thenThrow(new IllegalStateException("internal-marker"));
+        var unavailable = mock(GovScopeMapper.class);
+        when(unavailable.reportRows(anySet(), any(), any())).thenThrow(new IllegalStateException("internal-marker"));
+        summary = new GovSummaryService(scopes, unavailable, fixture.txManager(), audit);
+        controller = new GovController(summary, scopes, audit);
         assertThatThrownBy(() -> summary.summary(platform)).isInstanceOf(BusinessException.class)
                 .hasMessageNotContaining("internal-marker");
         assertThatThrownBy(() -> controller.exportCsv("all")).isInstanceOf(BusinessException.class);
