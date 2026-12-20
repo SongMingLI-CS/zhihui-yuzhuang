@@ -101,6 +101,26 @@ class Gateway(unittest.TestCase):
             self.assertIn("default $request_id;",raw)
         self.assertIn("access_log off;",read(ROOT/"h5/nginx.conf"))
 
+    def test_response_trace_for_gateway_and_proxied_requests(self):
+        # add_header without "always" omits gateway-generated errors. A child
+        # add_header shadows the entire list inherited from the server.
+        for name, expected in [("nginx.conf", 1), ("nginx.prod.conf.template", 2)]:
+            text = re.sub(r"(?m)^\s*#.*$", "", read(NGINX/name))
+            text = text.replace("include /etc/nginx/conf.d/proxy-common.inc;", read(NGINX/"proxy-common.inc"))
+            servers = re.split(r"(?m)^server\s*\{", text)[1:]
+            self.assertEqual(len(servers), expected)
+            for server in servers:
+                prefix, rest = re.split(r"(?m)^    location\s", server, maxsplit=1)
+                self.assertEqual(re.findall(r"(?im)^\s*add_header\s+X-Request-Id\s+([^;]+);", prefix),
+                                 ["$yz_trace always"])
+                self.assertNotRegex(rest, r"(?m)^\s*(?:add_header|proxy_pass_header|proxy_hide_header)\s")
+                if "proxy_pass " in rest:
+                    self.assertEqual(prefix.count("proxy_hide_header X-Request-Id;"), 1)
+                    self.assertNotIn("proxy_intercept_errors on;", server)
+        tls = read(NGINX/"nginx.prod.conf.template").split("listen 443 ssl;", 1)[1].split("    location", 1)[0]
+        for directive in ("limit_req_status 429;", "limit_conn_status 429;"):
+            self.assertIn(directive, tls)
+
     def test_static_shell(self):
         h5=read(ROOT/"h5/nginx.conf")
         self.assertIn("try_files $uri =404;",h5)
