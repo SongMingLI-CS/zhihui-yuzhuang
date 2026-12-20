@@ -17,13 +17,13 @@ import { Badge } from '@/components/ui/Badge';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { MetricCard } from '@/components/dashboard/MetricCard';
 import { TrendChart } from '@/components/dashboard/TrendChart';
-import { SalesShareChart } from '@/components/dashboard/SalesShareChart';
+import { SalesShareChart, type ProductShare } from '@/components/dashboard/SalesShareChart';
 import { RealtimeFeed } from '@/components/dashboard/RealtimeFeed';
 import { LiveEventFeed } from '@/components/dashboard/LiveEventFeed';
 import { SIMULATED_REALTIME_FEED } from '@/lib/config';
 import { fetchDashboardSummary } from '@/lib/http';
 import { formatDate, formatInt, formatYuan } from '@/lib/format';
-import type { SalesShareItem, TrendPoint } from '@/lib/demo';
+import type { TrendPoint } from '@/lib/demo';
 
 /** RealtimeFeed 客户端模拟的基准事件速率（仅作流语义演示基线，非经营数据）。 */
 const FEED_TPS = 60;
@@ -54,12 +54,14 @@ export default function DashboardPage() {
     [summary],
   );
 
-  const salesShare = useMemo<SalesShareItem[]>(() => {
+  const salesShare = useMemo<ProductShare[]>(() => {
     const items = summary?.topProducts ?? [];
-    const total = items.reduce((s, p) => s + p.salesAmount, 0) || 1;
+    const total = items.reduce((s, p) => s + p.salesAmount, 0);
     return items.map((p, i) => ({
       name: p.spuName,
-      value: Math.round((p.salesAmount / total) * 1000) / 10,
+      skuId: p.skuId,
+      quantity: p.quantity,
+      value: total > 0 ? Math.round((p.salesAmount / total) * 1000) / 10 : 0,
       amount: p.salesAmount,
       color: SHARE_COLORS[i % SHARE_COLORS.length],
     }));
