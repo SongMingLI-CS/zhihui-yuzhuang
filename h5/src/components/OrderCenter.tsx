@@ -110,6 +110,12 @@ export default function OrderCenter() {
     setError(null);
   }, []);
 
+  // Invalidate both request sequences on unmount, including a newer manual refresh.
+  const invalidateRequests = useCallback(() => {
+    revision.current += 1;
+    listRevision.current += 1;
+  }, []);
+
   useEffect(() => {
     const refresh = (event: Event) => {
       if (event.type === 'storage') {
@@ -125,12 +131,11 @@ export default function OrderCenter() {
     window.addEventListener('storage', refresh);
     window.addEventListener('orders:changed', refresh);
     return () => {
-      ++revision.current;
-      ++listRevision.current;
+      invalidateRequests();
       window.removeEventListener('storage', refresh);
       window.removeEventListener('orders:changed', refresh);
     };
-  }, [clearDetail, refreshList]);
+  }, [clearDetail, refreshList, invalidateRequests]);
 
   const run = async (
     fn: () => Promise<GuestOrderLookupResponse>, proof: string, expected?: string, recovering?: PurchaseIntent, legacy = false,
