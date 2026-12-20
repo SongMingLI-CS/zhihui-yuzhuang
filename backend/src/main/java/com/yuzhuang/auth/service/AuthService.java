@@ -20,6 +20,9 @@ public interface AuthService {
      */
     AuthLoginResponse login(AuthLoginRequest request);
 
+    /** Revoke only the currently presented, verified session. Repeated logout is safe. */
+    void logout(AuthPrincipal principal);
+
     /**
      * 修改当前登录账号密码（含首次登录强制改密）。
      *

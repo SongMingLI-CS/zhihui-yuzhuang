@@ -7,6 +7,7 @@ import com.yuzhuang.common.trace.TraceContext;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
@@ -44,7 +45,10 @@ public class GlobalExceptionHandler {
             rc = ResultCode.SYSTEM_ERROR;
         }
         log.warn("[business] code={}, requestId={}", rc.getCode(), TraceContext.getRequestId());
-        return ResponseEntity.status(rc.getHttpStatus()).body(ApiResponse.fail(rc));
+        // The initial EventSource handshake requests text/event-stream. Before a
+        // stream opens the rejection is an ordinary, sanitized API error.
+        return ResponseEntity.status(rc.getHttpStatus()).contentType(MediaType.APPLICATION_JSON)
+                .body(ApiResponse.fail(rc));
     }
 
     /** @RequestBody + @Valid 校验失败。 */

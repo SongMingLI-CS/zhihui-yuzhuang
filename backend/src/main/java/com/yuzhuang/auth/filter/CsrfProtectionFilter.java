@@ -23,7 +23,7 @@ import java.util.Set;
  *   <li>仅作用于 {@code /api/v1/**} 的非安全方法（POST/PUT/PATCH/DELETE）；</li>
  *   <li>仅当请求携带会话 Cookie（说明使用浏览器 Cookie 认证）时校验；纯 Bearer 客户端不受影响；</li>
  *   <li>要求请求头 {@code X-CSRF-Token} 与 CSRF Cookie 值常量时间相等，否则 403 + A1003；</li>
- *   <li>登录/登出端点豁免（登录时尚无会话；登出为幂等且无副作用）。</li>
+ *   <li>登录端点豁免，携带会话 Cookie 的退出操作必须验证。</li>
  * </ul>
  */
 @Component
@@ -32,7 +32,7 @@ public class CsrfProtectionFilter extends OncePerRequestFilter {
 
     private static final Set<String> UNSAFE_METHODS = Set.of("POST", "PUT", "PATCH", "DELETE");
     private static final Set<String> EXEMPT_PATHS = Set.of(
-            "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/csrf");
+            "/api/v1/auth/login", "/api/v1/auth/csrf");
 
     private final SessionCookieService sessionCookieService;
 

@@ -2,16 +2,25 @@ package com.yuzhuang.order;
 
 import com.yuzhuang.auth.context.AuthContext;
 import com.yuzhuang.auth.context.AuthPrincipal;
+import com.yuzhuang.common.exception.BusinessException;
 import com.yuzhuang.event.controller.EventStreamController;
 import com.yuzhuang.event.dto.EventItem;
 import com.yuzhuang.event.service.EventStreamService;
 import com.yuzhuang.web.exception.GlobalExceptionHandler;
+import com.yuzhuang.web.security.AuthGuardInterceptor;
+import com.yuzhuang.web.security.EndpointSecurityPolicy;
+import jakarta.servlet.DispatcherType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.request.async.WebAsyncManager;
+import org.springframework.web.context.request.async.WebAsyncUtils;
+import org.springframework.web.method.HandlerMethod;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -21,6 +30,7 @@ import java.util.concurrent.ScheduledFuture;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -77,6 +87,64 @@ class OfflineEventStreamTest {
                 .contains("event:reset\n", "id:\n");
         verify(events, times(1)).recentByScope(any(), any(), anyInt());
         verify(future).cancel(false);
+    }
+
+    @Test
+    void revokeDuringTheDatabaseReadDiscardsTheBufferedBatch() throws Exception {
+        when(events.recentByScope(scope, null, 50)).thenAnswer(invocation -> {
+            doThrow(new IllegalStateException("session changed")).when(sessions).requireCurrent(principal, false);
+            return List.of(EventItem.builder().id(42L).tenantId("shop-a").status("PENDING").build());
+        });
+        var result = mvc.perform(get("/api/v1/events/stream")).andExpect(request().asyncStarted()).andReturn();
+        AuthContext.clear();
+        task.getValue().run();
+        assertThat(result.getResponse().getContentAsString(StandardCharsets.UTF_8)).doesNotContain("event:event");
+        verify(future).cancel(false);
+    }
+
+    @Test
+    void onlyTheCommittedPreviouslyAuthorizedStreamCanCompleteAsynchronously() throws Exception {
+        var guard = new AuthGuardInterceptor(new EndpointSecurityPolicy(), sessions);
+        var request = new MockHttpServletRequest("GET", "/api/v1/events/stream");
+        var response = new MockHttpServletResponse();
+        var controller = new EventStreamController(events, scheduler, sessions);
+        var handler = new HandlerMethod(controller, "stream", String.class);
+        var other = new HandlerMethod(controller, "recent", Long.class, Integer.class);
+        request.setDispatcherType(DispatcherType.REQUEST);
+        assertThat(guard.preHandle(request, response, handler)).isTrue();
+        AuthContext.clear();
+        request.setDispatcherType(DispatcherType.ASYNC);
+        assertThatThrownBy(() -> guard.preHandle(request, response, handler))
+                .isInstanceOf(BusinessException.class);
+        response.flushBuffer();
+        assertThatThrownBy(() -> guard.preHandle(request, response, handler))
+                .isInstanceOf(BusinessException.class);
+        var completion = mock(WebAsyncManager.class);
+        when(completion.hasConcurrentResult()).thenReturn(true);
+        request.setAttribute(WebAsyncUtils.WEB_ASYNC_MANAGER_ATTRIBUTE, completion);
+        assertThatThrownBy(() -> guard.preHandle(request, response, other))
+                .isInstanceOf(BusinessException.class);
+        assertThat(guard.preHandle(request, response, handler)).isTrue();
+        request.setDispatcherType(DispatcherType.REQUEST);
+        assertThatThrownBy(() -> guard.preHandle(request, response, handler))
+                .isInstanceOf(BusinessException.class);
+        var fresh = new MockHttpServletRequest("GET", "/api/v1/events/stream");
+        fresh.setDispatcherType(DispatcherType.ASYNC);
+        fresh.setAttribute(WebAsyncUtils.WEB_ASYNC_MANAGER_ATTRIBUTE, completion);
+        assertThatThrownBy(() -> guard.preHandle(fresh, response, handler))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    void streamHandshakeUsesTheSameJsonErrorContractAsOtherHttpRequests() throws Exception {
+        AuthContext.clear();
+        var guard = new AuthGuardInterceptor(new EndpointSecurityPolicy(), sessions);
+        var endpoint = MockMvcBuilders.standaloneSetup(new EventStreamController(events, scheduler, sessions))
+                .addInterceptors(guard).setControllerAdvice(new GlobalExceptionHandler()).build();
+        var response = endpoint.perform(get("/api/v1/events/stream").accept("text/event-stream"))
+                .andExpect(status().isUnauthorized()).andReturn().getResponse();
+        assertThat(response.getContentAsString(StandardCharsets.UTF_8)).contains("A1002");
+        verifyNoInteractions(scheduler);
     }
 
     @Test

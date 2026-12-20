@@ -107,7 +107,7 @@ http.interceptors.response.use(undefined, (error) => {
     body?.code === 'A1002' &&
     typeof url === 'string' &&
     !url.includes('/auth/login') && !url.includes('/auth/password/change') &&
-    !url.includes('/auth/me') &&
+    !url.includes('/auth/me') && !url.includes('/auth/logout') &&
     typeof window !== 'undefined'
   ) {
     setAccessToken(null);
@@ -160,7 +160,7 @@ export async function fetchMe(): Promise<UserInfo> {
   return unwrap(res);
 }
 
-/** 登出：服务端清除会话 Cookie。 */
+/** 退出当前会话。服务端确认撤销前保留重试能力。 */
 export async function logout(): Promise<void> {
   const res = await http.post<ApiResponse<{ loggedOut: boolean }>>(`${API_BASE}/auth/logout`);
   if (!(await unwrap(res))?.loggedOut) throw new ApiError('未收到退出确认');

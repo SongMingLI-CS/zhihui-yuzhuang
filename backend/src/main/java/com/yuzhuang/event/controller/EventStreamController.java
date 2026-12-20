@@ -107,6 +107,9 @@ public class EventStreamController {
                     return;
                 }
                 List<EventItem> items = eventStreamService.recentByScope(scope, cursor.get(), BATCH);
+                // A logout, account change or grant revision may have committed while
+                // the database was reading this batch. Never publish that stale snapshot.
+                if (!items.isEmpty()) sessions.requireCurrent(principal, false);
                 for (EventItem item : items) {
                     if (closed.get()) return;
                     emitter.send(SseEmitter.event().id(item.getId().toString()).name("event").data(item));

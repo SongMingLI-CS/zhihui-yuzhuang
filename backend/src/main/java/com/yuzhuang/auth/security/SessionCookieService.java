@@ -93,6 +93,8 @@ public class SessionCookieService {
                 .maxAge(Duration.ZERO)
                 .build();
         response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
+        response.addHeader(HttpHeaders.SET_COOKIE, builder(csrfCookieName, "")
+                .httpOnly(false).maxAge(Duration.ZERO).build().toString());
     }
 
     /**

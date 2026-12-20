@@ -16,6 +16,7 @@ import com.yuzhuang.common.enums.ResultCode;
 import com.yuzhuang.common.exception.BusinessException;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 
 /**
@@ -94,6 +95,23 @@ public class AuthServiceImpl implements AuthService {
                 .mustChangePassword(Boolean.TRUE.equals(user.getMustChangePassword()))
                 .user(toUserInfo(user))
                 .build();
+    }
+
+    @Override
+    public void logout(AuthPrincipal principal) {
+        // Unsigned, absent or expired credentials have no active session to revoke.
+        if (principal == null) return;
+        if (principal.getExpiresAt() == null || principal.getSessionFingerprint() == null) {
+            throw new BusinessException(ResultCode.UNAUTHORIZED);
+        }
+        try {
+            // Bound cleanup per call and retain a full extra day for server clock skew.
+            // The final statement commits atomically before any cookies are cleared.
+            userMapper.pruneExpiredSessions(Instant.now().minusSeconds(86400L).getEpochSecond());
+            userMapper.revokeSession(principal);
+        } catch (RuntimeException unavailable) {
+            throw new BusinessException(ResultCode.DEPENDENT_SERVICE_ERROR, "未能确认退出，请稍后重试");
+        }
     }
 
     @Override

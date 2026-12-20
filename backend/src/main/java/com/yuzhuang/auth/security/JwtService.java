@@ -12,9 +12,12 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.UUID;
 import java.util.Map;
 
 /**
@@ -74,6 +77,7 @@ public class JwtService {
         payload.put("role", principal.getRole());
         payload.put("displayName", principal.getDisplayName());
         payload.put("securityRevision", principal.getSecurityRevision());
+        payload.put("jti", UUID.randomUUID().toString());
         payload.put("iat", now);
         payload.put("exp", now + expireSeconds);
 
@@ -116,11 +120,24 @@ public class JwtService {
                 .userId(integerClaim(payload, "userId"))
                 .securityRevision(integerClaim(payload, "securityRevision"))
                 .expiresAt(exp)
+                .sessionFingerprint(fingerprint(signingInput))
                 .username(username)
                 .tenantId(tenant)
                 .role(role)
                 .displayName(payload.get("displayName") instanceof String label ? label : username)
                 .build();
+    }
+
+    // Bind legacy tokens without jti as well. Alternate encodings of the signature
+    // must never produce a different session identifier.
+    private static String fingerprint(String signingInput) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(signingInput.getBytes(StandardCharsets.US_ASCII));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
 
     private byte[] sign(String input) {

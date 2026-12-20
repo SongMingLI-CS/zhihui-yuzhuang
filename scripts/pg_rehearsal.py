@@ -117,7 +117,7 @@ def client(args, program, *flags):
 def snapshot(db):
     result={key:[list(x) for x in db.execute(sql).fetchall()] for key,sql in CHECKS.items()}
     history=[(x[0],x[1],x[3]) for x in result["migration"]]
-    if (len(history) not in (7,8,9) or history!=[(str(i),"SQL",True) for i in range(1,len(history)+1)]
+    if (len(history) not in (7,8,9,10) or history!=[(str(i),"SQL",True) for i in range(1,len(history)+1)]
             or any(result[key]!=[[0]] for key in ANOMALIES)):
         raise ValueError("migration or reconciliation requires review")
     db.execute("SELECT security_revision FROM v_active_session WHERE FALSE")
@@ -127,7 +127,7 @@ def snapshot(db):
     elif any(db.execute("SELECT to_regclass(%s)",("public."+table,)).fetchone()[0]
              for table in ("t_event_inbox","t_event_quarantine","t_event_redrive")):
         raise ValueError("partially applied delivery migration")
-    if len(history)==9:
+    if len(history)>=9:
         ledgers["deadlineLedger"] = """SELECT id,payment_expires_at_ms,close_failure_count,
             close_retry_after_ms,pay_channel,pay_trade_no FROM t_order ORDER BY id"""
         if not db.execute("""SELECT EXISTS (
@@ -138,6 +138,21 @@ def snapshot(db):
     elif db.execute("""SELECT EXISTS (SELECT 1 FROM information_schema.columns
             WHERE table_schema='public' AND table_name='t_order'
               AND column_name IN ('payment_expires_at_ms','close_failure_count','close_retry_after_ms'))""").fetchone()[0]:
+        raise ValueError("migration or reconciliation requires review")
+    if len(history)==10:
+        if not db.execute("""SELECT EXISTS (
+                SELECT 1 FROM pg_index i JOIN pg_class c ON i.indexrelid=c.oid
+                WHERE i.indrelid='public.t_revoked_session'::regclass AND i.indisvalid
+                AND c.relname='idx_revoked_session_expiry' AND i.indpred IS NULL
+                AND pg_get_indexdef(i.indexrelid,1,TRUE)='expires_at_epoch')
+                AND EXISTS (SELECT 1 FROM pg_index i
+                WHERE i.indrelid='public.t_revoked_session'::regclass AND i.indisprimary AND i.indisvalid
+                AND i.indnkeyatts=1 AND pg_get_indexdef(i.indexrelid,1,TRUE)='fingerprint')""").fetchone()[0]:
+            raise ValueError("migration or reconciliation requires review")
+        # Revocations must survive a restore. Publish only a digest, never individual session identifiers.
+        ledgers["revocationLedger"] = """SELECT fingerprint,expires_at_epoch
+            FROM t_revoked_session ORDER BY fingerprint COLLATE "C" """
+    elif db.execute("SELECT to_regclass('public.t_revoked_session')").fetchone()[0]:
         raise ValueError("migration or reconciliation requires review")
     for name,sql in ledgers.items():
         digest=hashlib.sha256()

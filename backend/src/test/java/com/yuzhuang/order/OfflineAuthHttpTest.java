@@ -164,6 +164,71 @@ class OfflineAuthHttpTest {
     }
 
     @Test
+    void logoutRevokesOnlyThePresentedSessionAndItsBearerCopy() throws Exception {
+        login(initial);
+        Cookie other = session;
+        login(initial);
+        Cookie current = session;
+        Cookie proof = csrf;
+        var result = send(write("/auth/logout", Map.of()), 200);
+        assertThat(success(result).path("loggedOut").asBoolean()).isTrue();
+        assertThat(result.getCookie("yz_session").getMaxAge()).isZero();
+        send(get(root + "/auth/me").cookie(current), 401);
+        assertThat(result.getCookie("yz_csrf").getMaxAge()).isZero();
+        send(get(root + "/auth/me").header("Authorization", "Bearer " + current.getValue()), 401);
+        send(get(root + "/auth/me").cookie(other), 200);
+        assertThat(users.selectById(id).getSecurityRevision()).isZero();
+
+        // A retry of a lost logout receipt cannot affect a later sign-in.
+        login(initial);
+        send(post(root + "/auth/logout").cookie(current, proof)
+                .header("X-CSRF-Token", proof.getValue()), 200);
+        send(get(root + "/auth/me").cookie(session), 200);
+        send(post(root + "/auth/logout").header("Authorization", "Bearer " + other.getValue()), 200);
+        send(get(root + "/auth/me").cookie(other), 401);
+        send(get(root + "/auth/me").cookie(session), 200);
+        send(post(root + "/auth/logout"), 200);
+    }
+
+    @Test
+    void logoutRequiresCookieProofAndRejectsMixedSessions() throws Exception {
+        login(initial);
+        Cookie other = session;
+        login(initial);
+        send(post(root + "/auth/logout").cookie(session, csrf), 403);
+        send(post(root + "/auth/logout").cookie(session, csrf).header("X-CSRF-Token", "wrong"), 403);
+        var mixed = send(write("/auth/logout", Map.of())
+                .header("Authorization", "Bearer " + other.getValue()), 401);
+        assertThat(mixed.getCookie("yz_session") == null).isTrue();
+        send(get(root + "/auth/me").cookie(other), 200);
+        send(get(root + "/auth/me").cookie(session), 200);
+    }
+
+    @Test
+    void storageFailureCannotConfirmLogoutOrClearTheBrowserSession() throws Exception {
+        login(initial);
+        try (var stmt = f.db.getConnection().createStatement()) {
+            stmt.execute("ALTER TABLE t_revoked_session RENAME TO fixture_unavailable");
+        }
+        var failure = send(write("/auth/logout", Map.of()), 503);
+        assertThat(json.readTree(failure.getContentAsByteArray()).path("code").asText()).isEqualTo("C5002");
+        assertThat(failure.getCookie("yz_session") == null && failure.getCookie("yz_csrf") == null).isTrue();
+        try (var stmt = f.db.getConnection().createStatement()) {
+            stmt.execute("ALTER TABLE fixture_unavailable RENAME TO t_revoked_session");
+            stmt.execute("INSERT INTO t_revoked_session VALUES ('expired', 1), ('live', 9999999999)");
+        }
+        send(get(root + "/auth/me").cookie(session), 200);
+        send(write("/auth/logout", Map.of()), 200);
+        send(get(root + "/auth/me").cookie(session), 401);
+        try (var stmt = f.db.getConnection().createStatement();
+             var rows = stmt.executeQuery("SELECT fingerprint FROM t_revoked_session ORDER BY expires_at_epoch")) {
+            assertThat(rows.next() && rows.getString(1).matches("[0-9a-f]{64}")).isTrue();
+            assertThat(rows.next() && "live".equals(rows.getString(1))).isTrue();
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
+    @Test
     void duplicateBrowserIdentityOrMissingProofIsRejected() throws Exception {
         login(initial);
         var shadow = new Cookie("yz_session", session.getValue());

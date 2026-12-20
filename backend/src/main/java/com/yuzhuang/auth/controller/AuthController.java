@@ -5,11 +5,15 @@ import com.yuzhuang.auth.dto.AuthLoginRequest;
 import com.yuzhuang.auth.dto.AuthLoginResponse;
 import com.yuzhuang.auth.dto.ChangePasswordRequest;
 import com.yuzhuang.auth.dto.UserInfoResponse;
+import com.yuzhuang.auth.filter.JwtAuthenticationFilter;
 import com.yuzhuang.auth.security.SessionCookieService;
 import com.yuzhuang.auth.service.AuthService;
 import com.yuzhuang.common.api.ApiResponse;
+import com.yuzhuang.common.enums.ResultCode;
+import com.yuzhuang.common.exception.BusinessException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
@@ -53,9 +57,13 @@ public class AuthController {
         return ApiResponse.success(result);
     }
 
-    @Operation(summary = "登出（清除会话 Cookie）", security = {})
+    @Operation(summary = "登出（撤销当前会话并清除 Cookie）", security = {})
     @PostMapping("/auth/logout")
-    public ApiResponse<Map<String, Object>> logout(HttpServletResponse response) {
+    public ApiResponse<Map<String, Object>> logout(HttpServletRequest request, HttpServletResponse response) {
+        if (Boolean.TRUE.equals(request.getAttribute(JwtAuthenticationFilter.CREDENTIAL_CONFLICT))) {
+            throw new BusinessException(ResultCode.UNAUTHORIZED);
+        }
+        authService.logout(AuthContext.get());
         sessionCookieService.clearSessionCookie(response);
         return ApiResponse.success(Map.of("loggedOut", true));
     }

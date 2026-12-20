@@ -18,7 +18,7 @@ import hashlib
 import hmac
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable, Optional, Sequence
 
 from fastapi import Request
@@ -73,6 +73,7 @@ class Principal:
     tenant_id: str
     role: str
     security_revision: int = 0
+    session_fingerprint: str = field(default="", repr=False, compare=False)
 
     def has_role(self, roles: Iterable[str]) -> bool:
         return self.role in set(roles)
@@ -169,6 +170,7 @@ def parse_token(token: str, *, secret: Optional[str] = None) -> Principal:
     return Principal(
         user_id=payload["userId"], username=payload["sub"], tenant_id=payload["tenantId"],
         role=payload["role"], security_revision=payload["securityRevision"],
+        session_fingerprint=hashlib.sha256(signing_input.encode("ascii")).hexdigest(),
     )
 
 
@@ -217,6 +219,7 @@ def _check_csrf(request: Request) -> None:
 _SESSION_SQL = """
 SELECT must_change_password FROM v_active_session
 WHERE user_id = %s AND username = %s AND tenant_id = %s AND role = %s AND security_revision = %s
+AND NOT EXISTS (SELECT 1 FROM t_revoked_session WHERE fingerprint = %s)
 """
 
 
@@ -225,7 +228,7 @@ async def require_active(principal: Principal) -> None:
         async with connection() as conn:
             cursor = await conn.execute(_SESSION_SQL, (
                 principal.user_id, principal.username, principal.tenant_id, principal.role,
-                principal.security_revision,
+                principal.security_revision, principal.session_fingerprint,
             ))
             row = await cursor.fetchone()
     except Exception as exc:

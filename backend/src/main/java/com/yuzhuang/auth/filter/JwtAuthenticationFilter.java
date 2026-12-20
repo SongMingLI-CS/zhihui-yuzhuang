@@ -23,12 +23,13 @@ import java.io.IOException;
  * 避免破坏现有开放接口（下单/商品查询）；后续鉴权由 {@link com.yuzhuang.web.security.AuthGuardInterceptor}
  * 按端点策略强制。顺序排在 {@code TenantContextFilter}(+2) 之后。
  *
- * <p>优先级：Authorization 头 > 会话 Cookie（兼容 H5 / 移动端 Bearer 与浏览器 Cookie 两种模式）。
+ * <p>同时携带 Authorization 和会话 Cookie 时，两种凭据必须一致。
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 3)
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
+    public static final String CREDENTIAL_CONFLICT = JwtAuthenticationFilter.class.getName() + ".conflict";
     private static final String BEARER_PREFIX = "Bearer ";
 
     private final JwtService jwtService;
@@ -45,6 +46,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         AuthContext.clear();
         if (request.getRequestURI().startsWith("/api/v1/")) response.setHeader("Cache-Control", "no-store");
         String token = resolveToken(request);
+        if (token == null && request.getHeader("Authorization") != null) {
+            request.setAttribute(CREDENTIAL_CONFLICT, Boolean.TRUE);
+        }
         if (token != null) {
             try {
                 AuthPrincipal principal = jwtService.parseToken(token);

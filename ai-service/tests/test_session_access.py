@@ -1,5 +1,6 @@
 """Synthetic only. No external identity database or production signing material."""
 import asyncio
+import hashlib
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -39,7 +40,10 @@ def test_signed_identity_bound_to_active_session(monkeypatch):
     assert p.security_revision == 7 and p.user_id == 12
     sql, args = conn.execute.await_args.args
     assert "v_active_session" in sql and "password_hash" not in sql
-    assert set(args) == {12, 7, "VILLAGE", "fixture", "shop-a"}
+    fingerprint = hashlib.sha256(token.rsplit(".", 1)[0].encode("ascii")).hexdigest()
+    assert "t_revoked_session" in sql and "NOT EXISTS" in sql
+    assert args == (12, "fixture", "shop-a", "VILLAGE", 7, fingerprint)
+    assert token not in args and fingerprint not in repr(p)
 
 
 @pytest.mark.parametrize("row,code", [(None, 401), ({"must_change_password": True}, 403)])

@@ -34,4 +34,7 @@ public class AuthPrincipal {
     /** Signed snapshot checked against the active account before each protected operation. */
     private Long securityRevision;
     private Long expiresAt;
+
+    /** SHA-256 of the verified signing input, never the raw bearer credential. */
+    private String sessionFingerprint;
 }

@@ -114,7 +114,7 @@ final class DeliveryLab implements AutoCloseable {
                 }
             }
             var resources = new PathMatchingResourcePatternResolver();
-            for (int version = 1; version <= 9; version++) {
+            for (int version = 1; version <= 10; version++) {
                 var matches = resources.getResources("classpath*:db/migration/V" + version + "__*.sql");
                 if (matches.length != 1) throw new IllegalStateException("Missing or ambiguous migration " + version);
                 try (var sql = matches[0].getInputStream()) {

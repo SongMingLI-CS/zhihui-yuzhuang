@@ -3,11 +3,11 @@ info:
   title: 智汇于庄 (Zhihui Yuzhuang) - Core Service OpenAPI Contract
   version: 1.3.0
   description: |
-    单一同源网关。Java V7 和 AI 共用 v_active_session。
+    单一同源网关。Java 和 AI 共用 V7 活动会话视图 v_active_session 和 V10 单会话撤销表 t_revoked_session。
     签发会话时绑定 securityRevision，旧会话、账号或所属租户停用、版本失效均需重新登录。
     有效身份首次改密前只能使用 me 和改密等自助接口，受保护的业务操作返回 403。
     会话 Cookie 为 yz_session。携带会话的写请求还需把可读 Cookie yz_csrf 回传为 X-CSRF-Token。
-    Java 的登录、退出和 CSRF 刷新例外。纯 Bearer 客户端不需要 CSRF。
+    Java 的登录和 CSRF 刷新例外。带会话 Cookie 的退出需要 CSRF。纯 Bearer 客户端不需要 CSRF。
     Cookie 与 Bearer 同时出现时必须一致。拒绝身份不明确的受保护请求。
     匿名问答只查 global。错误或失效身份不会降为匿名问答。
 servers:
@@ -698,10 +698,17 @@ paths:
   /api/v1/auth/logout:
     post:
       tags: [认证]
-      summary: 登出（清除会话 Cookie）
+      summary: 退出当前会话，保留同账号的其他会话
+      description: |
+        已登录会话由服务端登记撤销并清除本机 Cookie。无身份或已过期时允许幂等清理。
+        有会话 Cookie 时须提供双提交 CSRF。仅 Bearer 请求可撤销自身。
+        身份冲突或数据库失败不清除 Cookie，客户端应保留重试路径。
       security: []
       responses:
-        '200': { description: 登出成功 }
+        '200': { description: 已退出或已经失效，data.loggedOut 为 true }
+        '401': { description: 身份冲突 A1002 }
+        '403': { description: Cookie 写操作缺少有效的 CSRF 证明 A1003 }
+        '503': { description: 无法确认会话撤销 C5002 }
   /api/v1/auth/csrf:
     get:
       tags: [认证]
