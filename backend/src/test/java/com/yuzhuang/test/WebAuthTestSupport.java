@@ -2,6 +2,12 @@ package com.yuzhuang.test;
 
 import com.yuzhuang.auth.context.AuthPrincipal;
 import com.yuzhuang.auth.security.JwtService;
+import com.yuzhuang.auth.entity.User;
+import com.yuzhuang.auth.enums.UserRole;
+import com.yuzhuang.auth.mapper.UserMapper;
+import com.yuzhuang.tenant.entity.Tenant;
+import com.yuzhuang.tenant.mapper.TenantMapper;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import org.springframework.beans.factory.annotation.Autowired;
 
 /**
@@ -18,6 +24,10 @@ public abstract class WebAuthTestSupport {
 
     @Autowired
     protected JwtService jwtService;
+    @Autowired
+    private UserMapper fixtureUsers;
+    @Autowired
+    private TenantMapper fixtureTenants;
 
     /** 构造指定角色 + 租户的认证主体（服务层直接测试需手动写入 AuthContext）。 */
     protected AuthPrincipal principal(String role, String tenantId) {
@@ -32,7 +42,19 @@ public abstract class WebAuthTestSupport {
 
     /** 签发指定角色 + 租户的 Bearer 令牌头。 */
     protected String bearer(String role, String tenantId) {
-        return "Bearer " + jwtService.generateToken(principal(role, tenantId));
+        if (fixtureTenants.selectCount(new LambdaQueryWrapper<Tenant>().eq(Tenant::getTenantId, tenantId)) == 0) {
+            fixtureTenants.insert(Tenant.builder().tenantId(tenantId).name("Fixture").status("ACTIVE").build());
+        }
+        String name = "contract-" + java.util.UUID.randomUUID();
+        User user = User.builder().username(name).role(UserRole.valueOf(role)).tenantId(tenantId)
+                .passwordHash("unused").displayName("Fixture").status("ACTIVE")
+                .mustChangePassword(false).securityRevision(0L).build();
+        fixtureUsers.insert(user);
+        AuthPrincipal session = principal(role, tenantId);
+        session.setUserId(user.getId());
+        session.setSecurityRevision(0L);
+        session.setUsername(name);
+        return "Bearer " + jwtService.generateToken(session);
     }
 
     protected String villageBearer() {

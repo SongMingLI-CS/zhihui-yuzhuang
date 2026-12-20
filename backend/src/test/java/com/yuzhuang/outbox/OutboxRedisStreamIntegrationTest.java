@@ -43,7 +43,7 @@ import static org.mockito.Mockito.when;
  *   <li>扫描 → XADD → PENDING 流转 PUBLISHED，且载荷（eventId/payload）确实入流；</li>
  *   <li>瞬时失败自动重试（retry_count+1 保持 PENDING），恢复后发布成功；</li>
  *   <li>持续失败达到 maxRetry 后置 FAILED 且不再被扫描（告警路径）；</li>
- *   <li>消费者解析 → 派单打点 → 幂等回写 PROCESSED → ACK；</li>
+ *   <li>消费者解析 → 核对事件 → 幂等回写 PROCESSED → ACK；</li>
  *   <li>端到端 PENDING → PUBLISHED → PROCESSED，全链路无死锁、无残留。</li>
  * </ul>
  */
@@ -122,6 +122,9 @@ class OutboxRedisStreamIntegrationTest {
         assertThat(afterFail.getStatus()).isEqualTo(OutboxStatus.PENDING.name());
         assertThat(afterFail.getRetryCount()).isEqualTo(1);
 
+        assertThat(afterFail.getNextAttemptAt()).isNotNull();
+        afterFail.setNextAttemptAt(outboxEventMapper.databaseNow().minusSeconds(1));
+        outboxEventMapper.updateById(afterFail);
         // 第二轮扫描：恢复 → 发布成功 → PUBLISHED
         assertThat(sweeper.publishPendingBatch(50, 5)).isEqualTo(1);
         OutboxEvent afterOk = outboxEventMapper.selectById(seeded.getId());
@@ -156,11 +159,11 @@ class OutboxRedisStreamIntegrationTest {
     }
 
     // ============================================================
-    // D. 消费：解析 → 派单打点 → 幂等回写 PROCESSED → ACK
+    // D. 消费：解析 → 核对事件 → 幂等回写 PROCESSED → ACK
     // ============================================================
 
     @Test
-    @DisplayName("消费者处理 PUBLISHED 事件 → 派单打点 + 回写 PROCESSED + 向 Stream ACK")
+    @DisplayName("消费者处理 PUBLISHED 事件 → 核对事件 + 回写 PROCESSED + 向 Stream ACK")
     void consumer_onMessage_dispatches_marksProcessed_andAcks() {
         OutboxEvent seeded = seedOutbox("PUBLISHED", 0, "ORD-D-0004");
 

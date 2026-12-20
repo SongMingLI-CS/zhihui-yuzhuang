@@ -33,7 +33,7 @@ public class DashboardController {
     @GetMapping("/dashboard/summary")
     public ApiResponse<DashboardSummaryResponse> summary() {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[dashboard] summary tenantId={}", tenantId);
+        log.debug("[dashboard] summary");
         return ApiResponse.success(dashboardService.summary(tenantId));
     }
 }

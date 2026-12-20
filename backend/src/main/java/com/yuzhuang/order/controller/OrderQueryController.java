@@ -52,8 +52,7 @@ public class OrderQueryController {
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "pageSize", defaultValue = "10") int pageSize) {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[order-query] list tenantId={}, status={}, fulfillmentStatus={}, keyword={}, orderSource={}, page={}, pageSize={}",
-                tenantId, status, fulfillmentStatus, keyword, orderSource, page, pageSize);
+        log.debug("[order-query] list");
         return ApiResponse.success(orderQueryService.listOrders(
                 tenantId, status, fulfillmentStatus, keyword, orderSource, page, pageSize));
     }
@@ -63,7 +62,7 @@ public class OrderQueryController {
     public ApiResponse<OrderDetailResponse> getOrderDetail(
             @PathVariable("orderNo") String orderNo) {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[order-query] detail tenantId={}, orderNo={}", tenantId, orderNo);
+        log.debug("[order-query] detail");
         return ApiResponse.success(orderQueryService.getOrderDetail(tenantId, orderNo));
     }
 }

@@ -7,6 +7,8 @@ import com.yuzhuang.order.dto.OrderSummaryResponse;
  */
 public interface OrderFulfillmentService {
 
+    OrderSummaryResponse startPicking(String tenantId, String orderNo);
+
     /**
      * 订单一键出库：履约状态 {@code READY → SHIPPED}。
      *

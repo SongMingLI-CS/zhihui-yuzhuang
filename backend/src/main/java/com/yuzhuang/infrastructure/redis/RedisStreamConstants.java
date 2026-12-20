@@ -17,8 +17,8 @@ public final class RedisStreamConstants {
     /** 订单事件消费者组（组内消息仅由一个消费者实例处理） */
     public static final String GROUP_ORDER_DISPATCH = "group_order_dispatch";
 
-    /** 本后端实例消费者名（横向扩容多实例部署时需按实例唯一化） */
-    public static final String CONSUMER_BACKEND = "consumer-backend-1";
+    public static final String CONSUMER_PREFIX = "consumer-backend-";
+    public static final String QUARANTINE = "stream:order:quarantine";
 
     /** Stream 消息字段：Outbox 事件主键（用于幂等回写 / 日志追踪） */
     public static final String FIELD_EVENT_ID = "eventId";

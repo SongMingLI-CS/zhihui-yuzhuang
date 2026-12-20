@@ -43,7 +43,7 @@ public class MerchantProductController {
             @RequestParam(value = "keyword", required = false) String keyword,
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "pageSize", defaultValue = "10") int pageSize) {
-        log.debug("[merchant] list products status={}, keyword={}", status, keyword);
+        log.debug("[merchant] list products");
         return ApiResponse.success(
                 merchantProductService.listProducts(AuthContext.require(), status, keyword, page, pageSize));
     }

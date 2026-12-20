@@ -2,6 +2,7 @@ package com.yuzhuang.event.controller;
 
 import com.yuzhuang.auth.context.AuthContext;
 import com.yuzhuang.auth.context.AuthPrincipal;
+import com.yuzhuang.auth.security.SessionAccess;
 import com.yuzhuang.common.api.ApiResponse;
 import com.yuzhuang.event.dto.EventItem;
 import com.yuzhuang.event.service.EventStreamService;
@@ -12,6 +13,9 @@ import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RequestHeader;
+import com.yuzhuang.common.enums.ResultCode;
+import com.yuzhuang.common.exception.BusinessException;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -21,7 +25,9 @@ import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 真实业务事件流接口（阶段 D）。
@@ -45,14 +51,15 @@ public class EventStreamController {
     private static final long POLL_SECONDS = 3L;
     /** 单次拉取上限。 */
     private static final int BATCH = 50;
-    /** 心跳间隔（秒）：仅发送注释行，保持连接不被中间代理断开。 */
-    private static final long HEARTBEAT_SECONDS = 20L;
 
+    private final SessionAccess sessions;
     private final EventStreamService eventStreamService;
     private final ScheduledExecutorService eventStreamScheduler;
 
     public EventStreamController(EventStreamService eventStreamService,
-                                 ScheduledExecutorService eventStreamScheduler) {
+                                 ScheduledExecutorService eventStreamScheduler,
+                                 SessionAccess sessions) {
+        this.sessions = sessions;
         this.eventStreamService = eventStreamService;
         this.eventStreamScheduler = eventStreamScheduler;
     }
@@ -67,47 +74,65 @@ public class EventStreamController {
 
     @Operation(summary = "真实业务事件 SSE 流（5 分钟自动断开后由浏览器重连）")
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter stream() {
+    public SseEmitter stream(
+            @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId) {
         AuthPrincipal principal = AuthContext.require();
-        // 在请求线程解析可见范围（ThreadLocal 不跨线程），随后仅传值给轮询任务
+        AtomicReference<Long> cursor = new AtomicReference<>(parseCursor(lastEventId));
         Set<String> scope = eventStreamService.resolveScope(principal);
         SseEmitter emitter = new SseEmitter(STREAM_TIMEOUT_MS);
-        AtomicLong cursor = new AtomicLong(0L);
-
-        ScheduledFuture<?> task = eventStreamScheduler.scheduleWithFixedDelay(() -> {
-            try {
-                List<EventItem> items = eventStreamService.recentByScope(scope, 
-                        cursor.get() == 0L ? null : cursor.get(), BATCH);
-                if (cursor.get() == 0L) {
-                    // 首轮：推最近一批，并把游标推进到最大 id（避免下一轮重复推送）
-                    for (EventItem item : items) {
-                        emitter.send(SseEmitter.event().name("event").data(item));
-                    }
-                    if (!items.isEmpty()) {
-                        cursor.set(items.get(items.size() - 1).getId());
-                    }
-                } else {
-                    for (EventItem item : items) {
-                        emitter.send(SseEmitter.event().name("event").data(item));
-                        cursor.set(item.getId());
-                    }
-                    emitter.send(SseEmitter.event().comment("hb"));
-                }
-            } catch (IOException | IllegalStateException ex) {
-                // 客户端断开：结束连接
-                emitter.complete();
-            } catch (Exception ex) { // noqa: BLE001 - 单次轮询异常不应中断连接
-                log.warn("[events] stream poll failed tenant={}", principal.getTenantId(), ex);
+        AtomicReference<ScheduledFuture<?>> scheduled = new AtomicReference<>();
+        AtomicBoolean closed = new AtomicBoolean();
+        Runnable stop = () -> {
+            if (closed.compareAndSet(false, true)) {
+                ScheduledFuture<?> task = scheduled.get();
+                if (task != null) task.cancel(false);
             }
-        }, 0L, POLL_SECONDS, TimeUnit.SECONDS);
-
-        Runnable stop = () -> task.cancel(true);
+        };
         emitter.onCompletion(stop);
+        emitter.onError(error -> stop.run());
         emitter.onTimeout(() -> {
             stop.run();
             emitter.complete();
         });
-        emitter.onError(e -> stop.run());
+
+        // The scheduler has no request ThreadLocal. Re-evaluate grants using the original principal.
+        ScheduledFuture<?> task = eventStreamScheduler.scheduleWithFixedDelay(() -> {
+            if (closed.get()) return;
+            try {
+                sessions.requireCurrent(principal, false);
+                if (!Objects.equals(scope, eventStreamService.resolveScope(principal))) {
+                    emitter.send(SseEmitter.event().name("reset").id("").data("scope"));
+                    stop.run();
+                    emitter.complete();
+                    return;
+                }
+                List<EventItem> items = eventStreamService.recentByScope(scope, cursor.get(), BATCH);
+                for (EventItem item : items) {
+                    if (closed.get()) return;
+                    emitter.send(SseEmitter.event().id(item.getId().toString()).name("event").data(item));
+                    cursor.set(item.getId());
+                }
+                if (items.isEmpty()) {
+                    emitter.send(SseEmitter.event().comment("hb"));
+                }
+            } catch (IOException | RuntimeException failure) {
+                stop.run();
+                log.debug("[events] stream closed type={}", failure.getClass().getSimpleName());
+                emitter.complete();
+            }
+        }, 0L, POLL_SECONDS, TimeUnit.SECONDS);
+        scheduled.set(task);
+        if (closed.get() && !task.isCancelled()) task.cancel(false);
         return emitter;
+    }
+
+    private static Long parseCursor(String value) {
+        if (value == null || value.isEmpty()) return null;
+        try {
+            if (value.matches("[0-9]{1,19}")) return Long.parseLong(value);
+        } catch (NumberFormatException overflow) {
+            // Same client error as malformed cursors.
+        }
+        throw new BusinessException(ResultCode.PARAM_ERROR, "无效的事件游标");
     }
 }

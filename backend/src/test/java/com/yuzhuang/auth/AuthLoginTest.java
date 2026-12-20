@@ -71,7 +71,7 @@ class AuthLoginTest {
     @Test
     void token_roundTrip_parsesClaims() {
         AuthPrincipal principal = AuthPrincipal.builder()
-                .userId(1L).username("admin").tenantId("tenant_yuzhuang_001")
+                .userId(1L).securityRevision(0L).username("admin").tenantId("tenant_yuzhuang_001")
                 .role("VILLAGE").displayName("于庄村委管理员").build();
         String token = jwtService.generateToken(principal);
         AuthPrincipal parsed = jwtService.parseToken(token);
@@ -84,7 +84,7 @@ class AuthLoginTest {
     @Test
     void token_tampered_throwsIllegalArgument() {
         AuthPrincipal principal = AuthPrincipal.builder()
-                .userId(1L).username("admin").tenantId("tenant_yuzhuang_001")
+                .userId(1L).securityRevision(0L).username("admin").tenantId("tenant_yuzhuang_001")
                 .role("VILLAGE").displayName("于庄村委管理员").build();
         String token = jwtService.generateToken(principal);
         String tampered = token.substring(0, token.length() - 2) + "xx";

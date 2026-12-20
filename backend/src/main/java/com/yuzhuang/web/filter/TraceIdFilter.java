@@ -9,7 +9,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
-import org.springframework.util.StringUtils;
+import java.util.Collections;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
@@ -29,10 +29,9 @@ public class TraceIdFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
-        String requestId = request.getHeader(HeaderNames.X_REQUEST_ID);
-        if (!StringUtils.hasText(requestId)) {
-            requestId = TraceContext.generateRequestId();
-        }
+        var headers = Collections.list(request.getHeaders(HeaderNames.X_REQUEST_ID));
+        String requestId = headers.size() == 1 && headers.get(0).matches("[A-Za-z0-9._-]{1,64}")
+                ? headers.get(0) : TraceContext.generateRequestId();
         TraceContext.setRequestId(requestId);
         response.setHeader(HeaderNames.X_REQUEST_ID, requestId);
         try {

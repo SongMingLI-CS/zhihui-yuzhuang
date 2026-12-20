@@ -44,6 +44,12 @@ public class OrderFulfillmentController {
         this.orderPaymentClosureService = orderPaymentClosureService;
     }
 
+    @Operation(summary = "已入账订单开始拣货（PENDING → PICKING）")
+    @PostMapping("/orders/{orderNo}/start-picking")
+    public ApiResponse<OrderSummaryResponse> startPicking(@PathVariable("orderNo") String orderNo) {
+        return ApiResponse.success(orderFulfillmentService.startPicking(AuthContext.require().getTenantId(), orderNo));
+    }
+
     @Operation(summary = "订单一键出库（READY → SHIPPED，可携带物流单号）")
     @PostMapping("/orders/{orderNo}/ship")
     public ApiResponse<OrderSummaryResponse> ship(
@@ -52,7 +58,7 @@ public class OrderFulfillmentController {
         String tenantId = AuthContext.require().getTenantId();
         String carrier = request == null ? null : request.getCarrier();
         String trackingNo = request == null ? null : request.getTrackingNo();
-        log.debug("[order] ship start tenantId={}, orderNo={}", tenantId, orderNo);
+        log.debug("[order] ship start");
         return ApiResponse.success(
                 orderFulfillmentService.shipOrder(tenantId, orderNo, carrier, trackingNo));
     }
@@ -62,7 +68,7 @@ public class OrderFulfillmentController {
     public ApiResponse<OrderSummaryResponse> markReady(
             @PathVariable("orderNo") String orderNo) {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[order] mark-ready start tenantId={}, orderNo={}", tenantId, orderNo);
+        log.debug("[order] mark-ready start");
         return ApiResponse.success(orderFulfillmentService.markReady(tenantId, orderNo));
     }
 
@@ -71,7 +77,7 @@ public class OrderFulfillmentController {
     public ApiResponse<OrderSummaryResponse> recover(
             @PathVariable("orderNo") String orderNo) {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[order] recover start tenantId={}, orderNo={}", tenantId, orderNo);
+        log.debug("[order] recover start");
         return ApiResponse.success(orderFulfillmentService.recoverFromAbnormal(tenantId, orderNo));
     }
 
@@ -82,7 +88,7 @@ public class OrderFulfillmentController {
             @RequestBody(required = false) @Valid OrderCancelRequest request) {
         String tenantId = AuthContext.require().getTenantId();
         String reason = request == null ? null : request.getReason();
-        log.debug("[order] cancel start tenantId={}, orderNo={}", tenantId, orderNo);
+        log.debug("[order] cancel start");
         return ApiResponse.success(orderPaymentClosureService.cancelOrder(tenantId, orderNo, reason));
     }
 }

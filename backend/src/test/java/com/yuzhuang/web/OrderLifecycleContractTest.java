@@ -129,6 +129,7 @@ class OrderLifecycleContractTest extends WebAuthTestSupport {
 
         // 正确凭证：200 且脱敏
         mockMvc.perform(post("/api/v1/orders/guest/lookup")
+                        .header(HeaderNames.X_TENANT_ID, TENANT_A)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"orderNo\":\"ORD-GUEST-1\",\"queryToken\":\"" + token + "\"}"))
                 .andExpect(status().isOk())
@@ -139,6 +140,7 @@ class OrderLifecycleContractTest extends WebAuthTestSupport {
 
         // 错误凭证：404（不区分不存在/凭证错误，防订单号枚举）
         mockMvc.perform(post("/api/v1/orders/guest/lookup")
+                        .header(HeaderNames.X_TENANT_ID, TENANT_A)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"orderNo\":\"ORD-GUEST-1\",\"queryToken\":\"wrong-token\"}"))
                 .andExpect(status().isNotFound())
@@ -148,6 +150,7 @@ class OrderLifecycleContractTest extends WebAuthTestSupport {
     @Test
     void guestLookup_missingToken_returns400() throws Exception {
         mockMvc.perform(post("/api/v1/orders/guest/lookup")
+                        .header(HeaderNames.X_TENANT_ID, TENANT_A)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"orderNo\":\"ORD-X\"}"))
                 .andExpect(status().isBadRequest())
@@ -166,6 +169,7 @@ class OrderLifecycleContractTest extends WebAuthTestSupport {
         orderMapper.updateById(withToken);
 
         mockMvc.perform(post("/api/v1/orders/guest/cancel")
+                        .header(HeaderNames.X_TENANT_ID, TENANT_A)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"orderNo\":\"ORD-GCANCEL-1\",\"queryToken\":\"" + token
                                 + "\",\"reason\":\"买错了\"}"))
@@ -177,6 +181,7 @@ class OrderLifecycleContractTest extends WebAuthTestSupport {
 
         // 凭证错误：404，且不得改动订单
         mockMvc.perform(post("/api/v1/orders/guest/cancel")
+                        .header(HeaderNames.X_TENANT_ID, TENANT_A)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"orderNo\":\"ORD-GCANCEL-1\",\"queryToken\":\"bad\"}"))
                 .andExpect(status().isNotFound())
@@ -197,6 +202,7 @@ class OrderLifecycleContractTest extends WebAuthTestSupport {
         }
 
         mockMvc.perform(post("/api/v1/orders/guest/list")
+                        .header(HeaderNames.X_TENANT_ID, TENANT_A)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"items\":["
                                 + "{\"orderNo\":\"ORD-LIST-1\",\"queryToken\":\"" + tokenA + "\"},"
@@ -218,6 +224,7 @@ class OrderLifecycleContractTest extends WebAuthTestSupport {
         }
         tooMany.append("]}");
         mockMvc.perform(post("/api/v1/orders/guest/list")
+                        .header(HeaderNames.X_TENANT_ID, TENANT_A)
                         .contentType(MediaType.APPLICATION_JSON).content(tooMany.toString()))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("A1001"));
@@ -252,6 +259,7 @@ class OrderLifecycleContractTest extends WebAuthTestSupport {
                 .fulfillmentStatus(fulfillment)
                 .paidAt(status == OrderStatus.PROCESSING ? LocalDateTime.now() : null)
                 .payChannel(status == OrderStatus.PROCESSING ? "SANDBOX" : null)
+                .payTradeNo(status == OrderStatus.PROCESSING ? "fixture-" + orderNo : null)
                 .recipientName("张三")
                 .recipientPhone("13800000000")
                 .detailedAddress("河南省周口市鹿邑县试量镇于庄村1号")

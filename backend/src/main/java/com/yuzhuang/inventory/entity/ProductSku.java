@@ -49,7 +49,7 @@ public class ProductSku {
     /** 乐观锁版本号（随 CAS 扣减自增） */
     private Integer version;
 
-    /** 状态：ACTIVE 在售 / INACTIVE 下架 */
+    /** 状态：ON_SALE 在售 / OFF_SHELF 下架 */
     private String status;
 
     /** 商品分类（如 GRAIN_OIL 粮油 / FRUIT 果蔬 / OTHER 其他） */

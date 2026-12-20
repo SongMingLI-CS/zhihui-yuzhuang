@@ -3,6 +3,8 @@ package com.yuzhuang.gov.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.yuzhuang.audit.service.AuditService;
 import com.yuzhuang.auth.context.AuthPrincipal;
+import com.yuzhuang.common.enums.ResultCode;
+import com.yuzhuang.common.exception.BusinessException;
 import com.yuzhuang.dashboard.dto.DashboardSummaryResponse;
 import com.yuzhuang.dashboard.service.DashboardService;
 import com.yuzhuang.gov.dto.GovSummaryResponse;
@@ -27,7 +29,7 @@ import java.util.Set;
 public class GovSummaryService {
 
     /** 口径版本：变更统计定义时递增，便于端上标识。 */
-    private static final String METRIC_VERSION = "2026.09-v1";
+    private static final String METRIC_VERSION = "2026.12-v2";
 
     private final GovScopeService govScopeService;
     private final DashboardService dashboardService;
@@ -59,9 +61,13 @@ public class GovSummaryService {
             DashboardSummaryResponse row;
             try {
                 row = dashboardService.summary(tenant.getTenantId());
-            } catch (Exception ex) {
-                // 单租户聚合异常不应中断整体大屏（该租户按 0 计入）
-                continue;
+                if (row == null || row.getTotalSales() == null || row.getTodaySales() == null) {
+                    throw new IllegalStateException("Incomplete totals");
+                }
+            } catch (RuntimeException unavailable) {
+                auditService.record("GOV_SUMMARY_VIEW", "SCOPE", String.valueOf(tenants.size()),
+                        "授权范围汇总未完成", false);
+                throw new BusinessException(ResultCode.DEPENDENT_SERVICE_ERROR, "部分租户数据暂不可用，汇总已中止");
             }
             totalOrders += row.getTotalOrders();
             totalSales = totalSales.add(row.getTotalSales());
@@ -91,7 +97,7 @@ public class GovSummaryService {
                         .description(description)
                         .build())
                 .metrics(GovSummaryResponse.MetricDefinition.builder()
-                        .salesAmount("交易额 = 非 CANCELLED 订单 total_amount 之和（含待支付锁定 GMV）")
+                        .salesAmount("非取消订单金额合计（含待支付，按订单创建日计入）")
                         .orderCount("订单量 = 授权范围内全部订单数（含已取消）")
                         .cancelledOrders("取消/超时关单单计入订单量，不计入交易额")
                         .version(METRIC_VERSION)
@@ -111,15 +117,17 @@ public class GovSummaryService {
     /** 解析授权范围内的业务租户（剔除 PLATFORM 平台租户与 global 共享目录）。 */
     private List<Tenant> resolveTenants(GovScopeService.ScopeResolution scope) {
         LambdaQueryWrapper<Tenant> wrapper = new LambdaQueryWrapper<Tenant>()
+                .eq(Tenant::getStatus, "ACTIVE")
                 .ne(Tenant::getTenantType, "PLATFORM")
+                .ne(Tenant::getTenantId, "global")
                 .orderByAsc(Tenant::getId);
-        if (!scope.all()) {
-            Set<String> ids = new LinkedHashSet<>(scope.tenantIds());
-            if (ids.isEmpty()) {
-                return List.of();
-            }
-            wrapper.in(Tenant::getTenantId, ids);
+        Set<String> ids = new LinkedHashSet<>(scope.tenantIds());
+        if (ids.isEmpty()) return List.of();
+        wrapper.in(Tenant::getTenantId, ids);
+        List<Tenant> rows = tenantMapper.selectList(wrapper);
+        if (rows.size() != ids.size()) {
+            throw new BusinessException(ResultCode.DEPENDENT_SERVICE_ERROR, "租户范围已变化，请重试");
         }
-        return tenantMapper.selectList(wrapper);
+        return rows;
     }
 }

@@ -19,6 +19,7 @@ import com.yuzhuang.order.enums.OrderStatus;
 import com.yuzhuang.order.mapper.OrderItemMapper;
 import com.yuzhuang.order.mapper.OrderMapper;
 import com.yuzhuang.order.support.QueryTokens;
+import com.yuzhuang.order.support.PaymentWindow;
 import com.yuzhuang.order.service.OrderService;
 import com.yuzhuang.outbox.entity.OutboxEvent;
 import com.yuzhuang.outbox.mapper.OutboxEventMapper;
@@ -29,12 +30,12 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -49,16 +50,10 @@ import java.util.concurrent.atomic.AtomicLong;
 @Service
 public class OrderServiceImpl implements OrderService {
 
-    /** 订单支付超时时长：30 分钟 */
-    private static final long PAYMENT_TIMEOUT_MILLIS = 30L * 60 * 1000L;
-
     /** Outbox 事件常量 */
     private static final String AGGREGATE_TYPE_ORDER = "ORDER";
     private static final String EVENT_TYPE_ORDER_CREATED = "ORDER_CREATED";
     private static final String OUTBOX_STATUS_PENDING = "PENDING";
-
-    /** SKU 在售状态（与特产读接口契约 status = 'ON_SALE' 对齐，见 ProductSkuMapper） */
-    private static final String SKU_STATUS_ON_SALE = "ON_SALE";
 
     /** 订单号序列（进程内自增，配合毫秒时间戳保证唯一） */
     private static final AtomicLong ORDER_SEQ =
@@ -72,52 +67,68 @@ public class OrderServiceImpl implements OrderService {
     private final OutboxEventMapper outboxEventMapper;
     private final InventoryService inventoryService;
     private final ObjectMapper objectMapper;
+    private final PaymentWindow paymentWindow;
 
     public OrderServiceImpl(OrderMapper orderMapper,
                             OrderItemMapper orderItemMapper,
                             OutboxEventMapper outboxEventMapper,
                             InventoryService inventoryService,
-                            ObjectMapper objectMapper) {
+                            ObjectMapper objectMapper,
+                            PaymentWindow paymentWindow) {
         this.orderMapper = orderMapper;
         this.orderItemMapper = orderItemMapper;
         this.outboxEventMapper = outboxEventMapper;
         this.inventoryService = inventoryService;
         this.objectMapper = objectMapper;
+        this.paymentWindow = paymentWindow;
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public OrderCheckoutResponse checkout(OrderCheckoutRequest request, String idempotencyKey) {
         String tenantId = TenantContext.getTenantId();
-
+        String recovery = request.getRecoveryToken();
+        if (idempotencyKey == null || idempotencyKey.isBlank() || idempotencyKey.length() > 128
+                || !idempotencyKey.equals(idempotencyKey.strip())
+                || (recovery != null && !recovery.matches("[A-Za-z0-9_-]{32}"))
+                || (idempotencyKey.startsWith("h5r-") != (recovery != null))
+                || (recovery != null && (!idempotencyKey.matches("h5r-[A-Za-z0-9_-]+")
+                    || idempotencyKey.contains(recovery)))) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "购买标识或恢复凭证格式错误");
+        }
         // 1. 幂等前置校验：同租户同幂等键已有有效订单 → 直接回放，避免重复扣减与重复发事件
         Order existing = orderMapper.selectOne(new LambdaQueryWrapper<Order>()
                 .eq(Order::getTenantId, tenantId)
                 .eq(Order::getIdempotencyKey, idempotencyKey));
         if (existing != null) {
-            if (isReplayable(existing.getStatus())) {
-                log.info("[order] idempotent replay orderNo={}, tenantId={}", existing.getOrderNo(), tenantId);
-                return toResponse(existing, null);
+            if ((recovery != null && !QueryTokens.matches(recovery, existing.getQueryTokenHash()))
+                    || !sameIntent(request, existing)) {
+                throw new BusinessException(ResultCode.INTENT_MISMATCH);
             }
-            log.warn("[order] idempotency conflict on status={}, tenantId={}", existing.getStatus(), tenantId);
-            throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT);
+            if (!isReplayable(existing.getStatus())) {
+                throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "原订单已关闭，请核对订单");
+            }
+            return toResponse(existing, recovery, true);
         }
 
-        // 2. 生成业务订单号 + 本人订单查询凭证（明文仅返回一次，库中只存哈希）
+        // Only the digest is stored. A modern client retains its own proof across retries.
         String orderNo = generateOrderNo();
-        String queryToken = QueryTokens.generate();
+        String queryToken = recovery == null ? QueryTokens.generate() : recovery;
         LocalDateTime now = LocalDateTime.now();
 
         // 3. 逐项 CAS 扣库存 + 计价（以数据库 SKU 实时价为唯一计价依据）
         List<OrderItem> items = new ArrayList<>(request.getItems().size());
         BigDecimal totalAmount = BigDecimal.ZERO;
         for (OrderItemRequest itemReq : request.getItems()) {
-            ProductSku sku = inventoryService.getSku(itemReq.getSkuId());
-            if (sku == null || !SKU_STATUS_ON_SALE.equals(sku.getStatus())) {
-                throw new BusinessException(ResultCode.INVENTORY_STOCK_OUT);
+            ProductSku sku = inventoryService.getSku(tenantId, itemReq.getSkuId());
+            if (sku == null) {
+                throw new BusinessException(ResultCode.NOT_FOUND, "商品已不可用");
             }
-            // CAS 扣减：影响行数为 0 由 InventoryService 抛 INVENTORY_STOCK_OUT
-            inventoryService.deductStock(sku.getId(), itemReq.getQuantity());
+            if (itemReq.getExpectedUnitPrice() == null
+                    || sku.getPrice().compareTo(itemReq.getExpectedUnitPrice()) != 0) {
+                throw new BusinessException(ResultCode.PRICE_CHANGED);
+            }
+            inventoryService.deductStock(tenantId, sku.getId(), itemReq.getQuantity(), sku.getPrice());
 
             BigDecimal unitPrice = sku.getPrice();
             BigDecimal subtotal = unitPrice.multiply(BigDecimal.valueOf(itemReq.getQuantity()));
@@ -141,10 +152,10 @@ public class OrderServiceImpl implements OrderService {
                 .totalAmount(totalAmount)
                 .status(OrderStatus.STOCK_CONFIRMED)
                 .fulfillmentStatus(FulfillmentStatus.PENDING)
-                .recipientName(request.getReceiverAddress().getRecipientName())
+                .recipientName(request.getReceiverAddress().getRecipientName().strip())
                 .recipientPhone(request.getReceiverAddress().getPhone())
-                .detailedAddress(request.getReceiverAddress().getDetailedAddress())
-                .remark(request.getRemark())
+                .detailedAddress(request.getReceiverAddress().getDetailedAddress().strip())
+                .remark(normalizeRemark(request.getRemark()))
                 .queryTokenHash(QueryTokens.hash(queryToken))
                 .createdAt(now)
                 .build();
@@ -152,7 +163,7 @@ public class OrderServiceImpl implements OrderService {
             orderMapper.insert(order);
         } catch (DuplicateKeyException e) {
             // 并发同键恰同时通过前置检查：唯一索引拦截，整体回滚（含已扣库存）
-            log.warn("[order] concurrent duplicate idempotencyKey={}, tenantId={}", idempotencyKey, tenantId);
+            log.warn("[order] concurrent duplicate checkout");
             throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT);
         }
 
@@ -164,26 +175,53 @@ public class OrderServiceImpl implements OrderService {
         // 6. 构建并写入 Outbox 事件（与订单同事务，状态 PENDING）
         outboxEventMapper.insert(buildOutboxEvent(order, items));
 
-        log.info("[order] checkout success orderNo={}, amount={}, tenantId={}",
-                orderNo, totalAmount, tenantId);
-        return toResponse(order, queryToken);
+        log.info("[order] checkout success");
+        return toResponse(order, queryToken, false);
     }
 
-    /** 既有订单是否可直接回放（非终态失败/已取消订单即可） */
+    private static String normalizeRemark(String value) {
+        return value == null || value.isBlank() ? null : value.strip();
+    }
+
+    private boolean sameIntent(OrderCheckoutRequest request, Order order) {
+        var address = request.getReceiverAddress();
+        if (request.getOrderSource() != order.getOrderSource()
+                || !Objects.equals(normalizeRemark(request.getRemark()), normalizeRemark(order.getRemark()))
+                || !Objects.equals(address.getRecipientName().strip(), order.getRecipientName().strip())
+                || !Objects.equals(address.getPhone(), order.getRecipientPhone())
+                || !Objects.equals(address.getDetailedAddress().strip(), order.getDetailedAddress().strip())) {
+            return false;
+        }
+        // Preserve line order, repeated SKUs and quantities. Decimal scale is not part of a price.
+        var lines = orderItemMapper.selectList(new LambdaQueryWrapper<OrderItem>()
+                .eq(OrderItem::getOrderNo, order.getOrderNo()).orderByAsc(OrderItem::getId));
+        if (lines.size() != request.getItems().size()) {
+            return false;
+        }
+        for (int i = 0; i < lines.size(); i++) {
+            var stored = lines.get(i);
+            var input = request.getItems().get(i);
+            if (!Objects.equals(input.getSkuId(), stored.getSkuId())
+                    || !Objects.equals(input.getQuantity(), stored.getQuantity())
+                    || stored.getUnitPrice().compareTo(input.getExpectedUnitPrice()) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
     private boolean isReplayable(OrderStatus status) {
         return status != null && status != OrderStatus.CANCELLED;
     }
 
     /** 组装响应：下单成功 status=STOCK_CONFIRMED，expireTime = 创建时刻 + 支付超时。 */
-    private OrderCheckoutResponse toResponse(Order order, String queryToken) {
-        LocalDateTime createdAt = order.getCreatedAt() != null ? order.getCreatedAt() : LocalDateTime.now();
-        long expireTime = createdAt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-                + PAYMENT_TIMEOUT_MILLIS;
+    private OrderCheckoutResponse toResponse(Order order, String queryToken, boolean replayed) {
+        long expireTime = paymentWindow.expiresAt(order.getCreatedAt());
         return OrderCheckoutResponse.builder()
                 .orderNo(order.getOrderNo())
                 .totalAmount(order.getTotalAmount())
                 .status(order.getStatus().name())
                 .expireTime(expireTime)
+                .replayed(replayed)
                 .queryToken(queryToken)
                 .build();
     }
@@ -214,7 +252,7 @@ public class OrderServiceImpl implements OrderService {
         try {
             payloadJson = objectMapper.writeValueAsString(payload);
         } catch (JsonProcessingException e) {
-            log.error("[order] serialize outbox payload failed, orderNo={}", order.getOrderNo(), e);
+            log.error("[order] serialize outbox payload failed");
             throw new BusinessException(ResultCode.SYSTEM_ERROR, "订单事件序列化失败");
         }
 

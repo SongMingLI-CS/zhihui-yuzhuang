@@ -43,7 +43,7 @@ public class OrderController {
             @RequestHeader(value = HeaderNames.X_TENANT_ID) String tenantId,
             @RequestHeader(value = HeaderNames.X_IDEMPOTENCY_KEY) String idempotencyKey,
             @Valid @RequestBody OrderCheckoutRequest request) {
-        log.debug("[order] checkout start tenantId={}, idempotencyKey={}", tenantId, idempotencyKey);
+        log.debug("[order] checkout start");
         return ApiResponse.success(orderService.checkout(request, idempotencyKey));
     }
 }

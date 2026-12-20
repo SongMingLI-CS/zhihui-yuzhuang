@@ -87,11 +87,13 @@ public class PlatformAdminServiceImpl implements PlatformAdminService {
                 .createdAt(LocalDateTime.now())
                 .build();
         try {
-            tenantMapper.insert(tenant);
+            if (tenantMapper.insert(tenant) != 1) {
+                throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT, "租户创建未确认");
+            }
         } catch (DuplicateKeyException ex) {
             throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT, "租户标识已存在");
         }
-        auditService.record("TENANT_CREATE", "TENANT", tenantId, "创建租户 " + tenant.getName(), true);
+        auditService.recordRequired("TENANT_CREATE", "TENANT", tenantId, "创建租户", true);
         return toTenantResponse(tenant);
     }
 
@@ -109,6 +111,11 @@ public class PlatformAdminServiceImpl implements PlatformAdminService {
     public AdminUserResponse createUser(UserCreateRequest request) {
         String username = request.username().trim();
         UserRole role = parseRole(request.role());
+        if (tenantMapper.selectCount(new LambdaQueryWrapper<Tenant>()
+                .eq(Tenant::getTenantId, request.tenantId().trim())
+                .eq(Tenant::getStatus, STATUS_ACTIVE)) != 1) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "请选择已启用的租户");
+        }
         Long exists = userMapper.selectCount(new LambdaQueryWrapper<User>()
                 .eq(User::getUsername, username));
         if (exists > 0) {
@@ -133,11 +140,13 @@ public class PlatformAdminServiceImpl implements PlatformAdminService {
                 .createdAt(LocalDateTime.now())
                 .build();
         try {
-            userMapper.insert(user);
+            if (userMapper.insert(user) != 1) {
+                throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT, "账号创建未确认");
+            }
         } catch (DuplicateKeyException ex) {
             throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT, "用户名已存在");
         }
-        auditService.record("USER_CREATE", "USER", username,
+        auditService.recordRequired("USER_CREATE", "USER", user.getId().toString(),
                 "创建账号 role=" + role + " tenant=" + user.getTenantId(), true);
         return toUserResponse(user);
     }
@@ -150,24 +159,13 @@ public class PlatformAdminServiceImpl implements PlatformAdminService {
         if (!STATUS_ACTIVE.equals(status) && !STATUS_DISABLED.equals(status)) {
             throw new BusinessException(ResultCode.PARAM_ERROR, "状态仅支持 ACTIVE / DISABLED");
         }
-        User update = new User();
-        update.setId(userId);
-        update.setStatus(status);
-        update.setUpdatedAt(LocalDateTime.now());
-        if (STATUS_DISABLED.equals(status)) {
-            update.setDisabledAt(LocalDateTime.now());
-            update.setDisabledReason(request.reason());
-        } else {
-            update.setDisabledAt(null);
-            update.setDisabledReason(null);
+        LocalDateTime now = LocalDateTime.now();
+        if (userMapper.reviseStatus(userId, user.getSecurityRevision(), status, now, request.reason()) != 1) {
+            throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT, "账号状态已变化，请刷新");
         }
-        userMapper.updateById(update);
-        user.setStatus(status);
-        user.setDisabledAt(update.getDisabledAt());
-        user.setDisabledReason(update.getDisabledReason());
-        auditService.record("USER_STATUS", "USER", user.getUsername(),
-                "账号状态更新为 " + status + "，原因：" + (request.reason() == null ? "-" : request.reason()), true);
-        return toUserResponse(user);
+        auditService.recordRequired("USER_STATUS", "USER", userId.toString(),
+                "账号状态更新为 " + status, true);
+        return toUserResponse(requireUser(userId));
     }
 
     @Override
@@ -175,17 +173,12 @@ public class PlatformAdminServiceImpl implements PlatformAdminService {
     public PasswordResetResponse resetPassword(Long userId) {
         User user = requireUser(userId);
         String tempPassword = generateTempPassword();
-        User update = new User();
-        update.setId(userId);
-        update.setPasswordHash(PasswordEncoder.encode(tempPassword));
-        update.setMustChangePassword(true);
-        update.setFailedLoginCount(0);
-        update.setLockedUntil(null);
-        update.setPasswordUpdatedAt(LocalDateTime.now());
-        update.setUpdatedAt(LocalDateTime.now());
-        userMapper.updateById(update);
-        auditService.record("USER_PASSWORD_RESET", "USER", user.getUsername(),
-                "管理员重置密码（一次性临时口令，需首次改密）", true);
+        if (userMapper.revisePassword(userId, user.getSecurityRevision(),
+                PasswordEncoder.encode(tempPassword), true, LocalDateTime.now()) != 1) {
+            throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT, "账号状态已变化，请刷新");
+        }
+        auditService.recordRequired("USER_PASSWORD_RESET", "USER", userId.toString(),
+                "管理员重置密码，需首次改密", true);
         return new PasswordResetResponse(user.getUsername(), tempPassword, true);
     }
 
@@ -197,7 +190,23 @@ public class PlatformAdminServiceImpl implements PlatformAdminService {
         if (!"ALL".equals(scopeType) && !"REGION".equals(scopeType) && !"TENANT".equals(scopeType)) {
             throw new BusinessException(ResultCode.PARAM_ERROR, "范围类型仅支持 ALL / REGION / TENANT");
         }
-        String scopeValue = "ALL".equals(scopeType) ? "*" : request.scopeValue().trim();
+        String scopeValue = request.scopeValue().trim();
+        if (user.getRole() != UserRole.GOVERNMENT || !STATUS_ACTIVE.equals(user.getStatus())) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "只能为启用的政府账号设置治理范围");
+        }
+        if ("ALL".equals(scopeType)) {
+            if (!"*".equals(scopeValue)) {
+                throw new BusinessException(ResultCode.PARAM_ERROR, "全部范围须明确填写 *");
+            }
+        } else {
+            var candidates = new LambdaQueryWrapper<Tenant>().eq(Tenant::getStatus, STATUS_ACTIVE)
+                    .ne(Tenant::getTenantType, "PLATFORM").ne(Tenant::getTenantId, "global");
+            if ("TENANT".equals(scopeType)) candidates.eq(Tenant::getTenantId, scopeValue);
+            else candidates.and(q -> q.eq(Tenant::getRegion, scopeValue).or().eq(Tenant::getParentRegion, scopeValue));
+            if (scopeValue.isEmpty() || "*".equals(scopeValue) || tenantMapper.selectCount(candidates) == 0) {
+                throw new BusinessException(ResultCode.PARAM_ERROR, "未找到匹配的启用业务租户");
+            }
+        }
         Long exists = govScopeMapper.selectCount(new LambdaQueryWrapper<GovScope>()
                 .eq(GovScope::getUserId, userId)
                 .eq(GovScope::getScopeType, scopeType)
@@ -213,9 +222,11 @@ public class PlatformAdminServiceImpl implements PlatformAdminService {
                 .grantedBy(currentUsername())
                 .createdAt(LocalDateTime.now())
                 .build();
-        govScopeMapper.insert(scope);
-        auditService.record("GOV_SCOPE_GRANT", "USER", user.getUsername(),
-                "授予范围 " + scopeType + "=" + scopeValue, true);
+        if (userMapper.reviseScope(userId, user.getSecurityRevision()) != 1 || govScopeMapper.insert(scope) != 1) {
+            throw new BusinessException(ResultCode.IDEMPOTENT_CONFLICT, "授权状态已变化，请刷新");
+        }
+        auditService.recordRequired("GOV_SCOPE_GRANT", "USER", userId.toString(),
+                "授予范围类型 " + scopeType, true);
         return toScopeResponse(scope);
     }
 

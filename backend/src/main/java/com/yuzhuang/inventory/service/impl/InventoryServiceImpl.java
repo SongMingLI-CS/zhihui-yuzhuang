@@ -7,6 +7,8 @@ import com.yuzhuang.inventory.mapper.ProductSkuMapper;
 import com.yuzhuang.inventory.service.InventoryService;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
+
 /**
  * 库存领域服务实现。
  *
@@ -24,22 +26,28 @@ public class InventoryServiceImpl implements InventoryService {
     }
 
     @Override
-    public ProductSku getSku(Long skuId) {
-        return productSkuMapper.selectById(skuId);
+    public ProductSku getSku(String tenantId, Long skuId) {
+        return productSkuMapper.selectAvailable(tenantId, skuId);
     }
 
     @Override
-    public void deductStock(Long skuId, Integer quantity) {
-        int rows = productSkuMapper.decreaseStockCas(skuId, quantity);
-        // CAS 影响行数为 0：要么库存不足，要么 SKU 已被置为下架/删除
-        if (rows == 0) {
+    public void deductStock(String tenantId, Long skuId, Integer quantity, BigDecimal price) {
+        if (productSkuMapper.decreaseStockCas(tenantId, skuId, quantity, price) != 1) {
+            ProductSku current = getSku(tenantId, skuId);
+            if (current == null) {
+                throw new BusinessException(ResultCode.NOT_FOUND, "商品已不可用");
+            }
+            if (current.getPrice().compareTo(price) != 0) {
+                throw new BusinessException(ResultCode.PRICE_CHANGED);
+            }
             throw new BusinessException(ResultCode.INVENTORY_STOCK_OUT);
         }
     }
 
     @Override
-    public void restoreStock(Long skuId, Integer quantity) {
-        // 幂等由调用方（超时关单的状态门）保证：只有 STOCK_CONFIRMED→CANCELLED 唯一一次成功才回补
-        productSkuMapper.restoreStock(skuId, quantity);
+    public void restoreStock(String tenantId, Long skuId, Integer quantity) {
+        if (productSkuMapper.restoreStock(tenantId, skuId, quantity) != 1) {
+            throw new BusinessException(ResultCode.ORDER_STATE_CONFLICT, "库存回补未完成，已中止关单");
+        }
     }
 }

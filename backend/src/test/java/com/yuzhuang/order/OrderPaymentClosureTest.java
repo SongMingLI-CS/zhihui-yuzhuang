@@ -48,7 +48,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * 支付（沙箱）与超时关单闭环测试（test profile，H2）。
  * 覆盖：支付成功流转与幂等、重复支付拒绝、关单+库存回补幂等与并发单胜、端点契约。
  */
-@SpringBootTest
+@SpringBootTest(properties = {"yuzhuang.app-env=test", "yuzhuang.demo.enabled=true",
+        "yuzhuang.order.sandbox-enabled=true"})
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 class OrderPaymentClosureTest extends WebAuthTestSupport {
@@ -166,7 +167,7 @@ class OrderPaymentClosureTest extends WebAuthTestSupport {
     @Test
     void closeExpired_paidOrProcessingOrdersAreSkipped() {
         ProductSku sku = seedSku("SKU-PAY-6", 30);
-        seedOrder(TENANT_A, "ORD-CL-P1", LocalDateTime.now().minusMinutes(61));
+        seedOrder(TENANT_A, "ORD-CL-P1", LocalDateTime.now().minusMinutes(5));
         seedItem("ORD-CL-P1", sku.getId(), 1);
         paymentClosureService.sandboxPay(TENANT_A, "ORD-CL-P1", new PaymentSandboxPayRequest(CHANNEL, "pay_trade_9006"));
 

@@ -2,6 +2,7 @@ package com.yuzhuang.order.dto;
 
 import com.yuzhuang.order.enums.OrderSource;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -32,10 +33,19 @@ public class OrderCheckoutRequest {
     /** 下单商品明细（至少 1 项） */
     @NotEmpty(message = "下单商品不能为空")
     @Valid
-    private List<@Valid OrderItemRequest> items;
+    private List<@NotNull @Valid OrderItemRequest> items;
 
     /** 收货人信息 */
     @NotNull(message = "收货信息不能为空")
     @Valid
     private ReceiverAddress receiverAddress;
+
+    /** Optional 24 random bytes, URL-safe base64 without padding, generated before the first attempt. */
+    @Pattern(regexp = "^[A-Za-z0-9_-]{32}$", message = "恢复凭证格式错误")
+    private String recoveryToken;
+
+    public OrderCheckoutRequest(OrderSource orderSource, String remark, List<OrderItemRequest> items,
+                                ReceiverAddress receiverAddress) {
+        this(orderSource, remark, items, receiverAddress, null);
+    }
 }

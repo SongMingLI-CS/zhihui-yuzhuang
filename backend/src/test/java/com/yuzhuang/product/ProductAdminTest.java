@@ -91,7 +91,7 @@ class ProductAdminTest extends WebAuthTestSupport {
         ProductSkuResponse created = productAdminService.createProduct(
                 new ProductUpsertRequest("SKU-UPD", "原名", new BigDecimal("10.00"), 5, "ON_SALE"), TENANT_A);
         ProductSkuResponse resp = productAdminService.updateProduct(created.getId(),
-                new ProductUpsertRequest("SKU-UPD", "新名", new BigDecimal("20.00"), 8, "ON_SALE"), TENANT_A);
+                new ProductUpsertRequest("SKU-UPD", "新名", new BigDecimal("20.00"), 8, "ON_SALE", created.getVersion()), TENANT_A);
         assertThat(resp.getSpuName()).isEqualTo("新名");
         assertThat(resp.getPrice()).isEqualByComparingTo("20.00");
         assertThat(resp.getStock()).isEqualTo(8);
@@ -168,7 +168,7 @@ class ProductAdminTest extends WebAuthTestSupport {
         AuthContext.set(principal("VILLAGE", TENANT_A));
         try {
             ProductSkuResponse resp = productAdminService.updateProduct(global.getId(),
-                    new ProductUpsertRequest("SKU-GLB-1", "运营改名", new BigDecimal("20.00"), 9, "ON_SALE"), TENANT_A);
+                    new ProductUpsertRequest("SKU-GLB-1", "运营改名", new BigDecimal("20.00"), 9, "ON_SALE", global.getVersion()), TENANT_A);
             assertThat(resp.getSpuName()).isEqualTo("运营改名");
             assertThat(resp.getTenantId()).isEqualTo("global");
         } finally {

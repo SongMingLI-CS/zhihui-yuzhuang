@@ -59,6 +59,7 @@ class EventStreamContractTest extends WebAuthTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.length()").value(2))
                 .andExpect(jsonPath("$.data[0].tenantId").value(TENANT_A))
+                .andExpect(jsonPath("$.data[0].payload").doesNotExist())
                 .andExpect(jsonPath("$.data[0].aggregateId").value("ORD-EV-A1"))
                 .andExpect(jsonPath("$.data[0].summary").value(org.hamcrest.Matchers.containsString("新订单创建")))
                 .andExpect(jsonPath("$.data[1].eventType").value("ORDER_PAID"));

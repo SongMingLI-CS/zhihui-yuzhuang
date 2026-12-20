@@ -15,4 +15,7 @@ public interface AuditService {
      * @param success    是否成功
      */
     void record(String action, String targetType, String targetId, String detail, boolean success);
+
+    /** 敏感导出必须有一条成功的审计写入回执。 */
+    void recordRequired(String action, String targetType, String targetId, String detail, boolean success);
 }

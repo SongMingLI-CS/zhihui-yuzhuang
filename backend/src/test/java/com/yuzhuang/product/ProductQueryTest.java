@@ -104,8 +104,9 @@ class ProductQueryTest {
             assertThat(r.getPrice()).isPositive();
             assertThat(r.getStock()).isNotNull();
             assertThat(r.getTenantId()).isEqualTo(GLOBAL);
-            assertThat(r.getDescription()).isNotBlank();
-            assertThat(r.getImageUrl()).isNotBlank();
+            assertThat(r.getDescription()).isNull();
+            assertThat(r.getImageUrl()).isNull();
+            assertThat(r.getVersion()).isZero();
         });
         assertThat(globalList.stream().map(ProductSkuResponse::getSkuCode)).containsExactlyInAnyOrder(
                 globalSesame.getSkuCode(), globalHoney.getSkuCode());
@@ -142,8 +143,9 @@ class ProductQueryTest {
         assertThat(detail.getPrice()).isEqualByComparingTo(new BigDecimal("68.00"));
         assertThat(detail.getStatus()).isEqualTo(STATUS_ON_SALE);
         assertThat(detail.getTenantId()).isEqualTo(GLOBAL);
-        assertThat(detail.getDescription()).isNotBlank();
-        assertThat(detail.getImageUrl()).isNotBlank();
+        assertThat(detail.getDescription()).isNull();
+        assertThat(detail.getImageUrl()).isNull();
+        assertThat(detail.getVersion()).isZero();
     }
 
     @Test
@@ -202,7 +204,8 @@ class ProductQueryTest {
                 .andExpect(jsonPath("$.data.skuCode").value("SKU-SESAME-001"))
                 .andExpect(jsonPath("$.data.status").value(STATUS_ON_SALE))
                 .andExpect(jsonPath("$.data.price").value(68.00))
-                .andExpect(jsonPath("$.data.imageUrl").isNotEmpty());
+                .andExpect(jsonPath("$.data.imageUrl").doesNotExist())
+                .andExpect(jsonPath("$.data.version").value(0));
     }
 
     @Test

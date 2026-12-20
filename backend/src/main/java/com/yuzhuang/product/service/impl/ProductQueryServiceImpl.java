@@ -1,5 +1,6 @@
 package com.yuzhuang.product.service.impl;
 
+import com.yuzhuang.common.context.TenantContext;
 import com.yuzhuang.common.enums.ResultCode;
 import com.yuzhuang.common.exception.BusinessException;
 import com.yuzhuang.inventory.entity.ProductSku;
@@ -15,26 +16,13 @@ import java.util.List;
  *
  * <p>查询语义与持久层 {@link ProductSkuMapper#selectAvailableList} 对齐：
  * 在售 = {@code status = 'ON_SALE'}，租户可见域 = 本租户 ∪ 全局（global）。
- * {@code description} 由 {@code spuName} 派生预置文案，{@code imageUrl}
- * 使用预置高清特产占位图地址（按 SKU 编码稳定生成，便于缓存与测试断言）。
+ * 展示信息只返回商品资料中实际登记的内容，没有图片来源时不填占位链接。
  */
 @Service
 public class ProductQueryServiceImpl implements ProductQueryService {
 
     /** 缺省租户标识（与 TenantContext / 契约缺省一致） */
     private static final String DEFAULT_TENANT_ID = "global";
-
-    /** 高清特产占位图地址前缀（预置，按 SKU 编码拼接图片文件名） */
-    private static final String IMAGE_URL_PREFIX = "https://cdn.yuzhuang.example/specialty/";
-
-    /** 图片文件扩展名 */
-    private static final String IMAGE_URL_SUFFIX = ".jpg";
-
-    /** description 预置文案前缀（由 spuName 派生） */
-    private static final String DESCRIPTION_PREFIX = "于庄原产地直发 · ";
-
-    /** description 预置文案后缀 */
-    private static final String DESCRIPTION_SUFFIX = "，传统工艺，地道风味";
 
     private final ProductSkuMapper productSkuMapper;
 
@@ -55,7 +43,7 @@ public class ProductQueryServiceImpl implements ProductQueryService {
         if (skuId == null) {
             throw new BusinessException(ResultCode.PARAM_ERROR, "商品 ID 不能为空");
         }
-        ProductSku sku = productSkuMapper.selectById(skuId);
+        ProductSku sku = productSkuMapper.selectAvailable(TenantContext.getTenantId(), skuId);
         if (sku == null) {
             throw new BusinessException(ResultCode.NOT_FOUND, "商品不存在");
         }
@@ -67,21 +55,22 @@ public class ProductQueryServiceImpl implements ProductQueryService {
         return (tenantId == null || tenantId.isBlank()) ? DEFAULT_TENANT_ID : tenantId.trim();
     }
 
-    /** 实体 → 响应装配：description / imageUrl 为派生/预置字段。 */
+    /** description 取已登记的 detail，未登记的图片保持为空。 */
     private ProductSkuResponse toResponse(ProductSku sku) {
-        String spuName = sku.getSpuName();
-        String description = DESCRIPTION_PREFIX + spuName + DESCRIPTION_SUFFIX;
-        String imageUrl = IMAGE_URL_PREFIX + sku.getSkuCode() + IMAGE_URL_SUFFIX;
         return ProductSkuResponse.builder()
                 .id(sku.getId())
                 .skuCode(sku.getSkuCode())
-                .spuName(spuName)
+                .spuName(sku.getSpuName())
+                .version(sku.getVersion())
                 .price(sku.getPrice())
                 .stock(sku.getStock())
                 .status(sku.getStatus())
                 .tenantId(sku.getTenantId())
-                .description(description)
-                .imageUrl(imageUrl)
+                .category(sku.getCategory())
+                .unit(sku.getUnit())
+                .origin(sku.getOrigin())
+                .detail(sku.getDetail())
+                .description(sku.getDetail())
                 .build();
     }
 }

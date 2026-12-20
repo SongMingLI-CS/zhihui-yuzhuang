@@ -42,7 +42,7 @@ public class OrderPaymentController {
             @PathVariable("orderNo") String orderNo,
             @Valid @RequestBody PaymentSandboxPayRequest request) {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[order-pay] sandbox pay orderNo={}, channel={}", orderNo, request.getChannel());
+        log.debug("[order-pay] sandbox pay");
         return ApiResponse.success(orderPaymentClosureService.sandboxPay(tenantId, orderNo, request));
     }
 }

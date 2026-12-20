@@ -5,12 +5,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yuzhuang.auth.context.AuthPrincipal;
 import com.yuzhuang.auth.enums.UserRole;
 import com.yuzhuang.event.dto.EventItem;
+import com.yuzhuang.common.enums.ResultCode;
+import com.yuzhuang.common.exception.BusinessException;
 import com.yuzhuang.gov.service.GovScopeService;
 import com.yuzhuang.outbox.entity.OutboxEvent;
 import com.yuzhuang.outbox.mapper.OutboxEventMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -22,7 +26,7 @@ import java.util.Set;
  * 租户范围由**已验证主体**推导：
  * <ul>
  *   <li>PLATFORM_ADMIN → 全域（{@code null}）；</li>
- *   <li>GOVERNMENT → 其 {@code t_gov_scope} 授权租户集合（ALL 授权 → 全域）；</li>
+ *   <li>GOVERNMENT → 其 {@code t_gov_scope} 授权租户集合（ALL 授权限启用的业务租户）；</li>
  *   <li>VILLAGE / COOPERATIVE → 仅本租户。</li>
  * </ul>
  * 无可见租户时直接返回空列表（不查库），避免越权与无效查询。
@@ -33,7 +37,7 @@ public class EventStreamService {
 
     private static final int MAX_LIMIT = 200;
     private static final int DEFAULT_LIMIT = 30;
-    private static final int PAYLOAD_MAX_CHARS = 1000;
+    private static final Set<String> ORDER_TYPES = Set.of("ORDER_CREATED", "ORDER_PAID", "ORDER_CANCELLED");
 
     private final OutboxEventMapper outboxEventMapper;
     private final GovScopeService govScopeService;
@@ -62,10 +66,13 @@ public class EventStreamService {
         }
         if (UserRole.GOVERNMENT.name().equals(role)) {
             GovScopeService.ScopeResolution scope = govScopeService.resolve(principal);
-            return scope.all() ? null : new LinkedHashSet<>(scope.tenantIds());
+            return new LinkedHashSet<>(scope.tenantIds());
         }
-        // VILLAGE / COOPERATIVE：仅本租户
-        return principal.getTenantId() == null ? Set.of() : Set.of(principal.getTenantId());
+        if (!UserRole.VILLAGE.name().equals(role) && !UserRole.COOPERATIVE.name().equals(role)) {
+            return Set.of();
+        }
+        String tenant = principal.getTenantId();
+        return tenant == null || tenant.isBlank() ? Set.of() : Set.of(tenant);
     }
 
     /** 拉取事件（afterId 为游标，null 表示最新一批）。 */
@@ -74,62 +81,65 @@ public class EventStreamService {
     }
 
     /**
-     * 按已解析的范围拉取事件（供 SSE 长连接使用：范围在请求线程解析后传入，
+     * 按已解析的范围拉取事件（SSE 按轮询周期重新核对授权，
      * 避免在线程池线程中读取 ThreadLocal）。
      *
      * @param scope {@code null} = 全域；空集合 = 无可见范围
      */
     public List<EventItem> recentByScope(Set<String> scope, Long afterId, Integer limit) {
+        if (afterId != null && afterId < 0) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "事件游标不能为负数");
+        }
         if (scope != null && scope.isEmpty()) {
             return List.of();
         }
         int size = limit == null || limit <= 0 ? DEFAULT_LIMIT : Math.min(limit, MAX_LIMIT);
         List<OutboxEvent> events = outboxEventMapper.selectEventsAfter(scope, afterId, size);
+        if (afterId == null) {
+            events = new ArrayList<>(events);
+            Collections.reverse(events);
+        }
         return events.stream().map(this::toItem).toList();
     }
 
     private EventItem toItem(OutboxEvent event) {
-        String payload = event.getPayload() == null ? "" : event.getPayload();
+        boolean order = "ORDER".equals(event.getAggregateType()) && event.getEventType() != null
+                && ORDER_TYPES.contains(event.getEventType());
+        String type = order ? event.getEventType() : "OTHER";
+        String ref = order && event.getAggregateId() != null && event.getAggregateId().matches("ORD[A-Za-z0-9_-]{1,61}")
+                ? event.getAggregateId() : "";
+        String label = switch (type) {
+            case "ORDER_CREATED" -> "新订单创建";
+            case "ORDER_PAID" -> "订单已登记支付";
+            case "ORDER_CANCELLED" -> "订单已取消/关闭";
+            default -> "业务事件";
+        };
         return EventItem.builder()
                 .id(event.getId())
                 .tenantId(event.getTenantId())
-                .eventType(event.getEventType())
-                .aggregateId(event.getAggregateId())
-                .summary(summarize(event))
+                .eventType(type)
+                .aggregateId(ref)
+                .summary(label + (ref.isEmpty() ? "" : " · " + ref) + (order ? amount(event) : ""))
                 .status(event.getStatus())
                 .createdAt(event.getCreatedAt() == null ? null : event.getCreatedAt().toString())
-                .payload(payload.length() > PAYLOAD_MAX_CHARS
-                        ? payload.substring(0, PAYLOAD_MAX_CHARS) + "…" : payload)
                 .build();
     }
 
-    /** 由事件类型 + 载荷派生中文摘要（仅用非 PII 字段）。 */
-    private String summarize(OutboxEvent event) {
-        String type = event.getEventType() == null ? "" : event.getEventType();
-        String label = switch (type) {
-            case "ORDER_CREATED" -> "新订单创建";
-            case "ORDER_PAID" -> "订单支付成功";
-            case "ORDER_CANCELLED" -> "订单已取消/关闭";
-            default -> type.isEmpty() ? "业务事件" : type;
-        };
-        String amount = null;
-        if (event.getPayload() != null && !event.getPayload().isBlank()) {
-            try {
-                JsonNode node = objectMapper.readTree(event.getPayload());
-                if (node.hasNonNull("totalAmount")) {
-                    amount = node.get("totalAmount").asText();
-                }
-            } catch (Exception ex) { // noqa: BLE001 - 载荷解析失败不影响摘要
-                log.debug("[events] payload parse failed id={}", event.getId());
+    /** Only a bounded nonnegative decimal from the order payload belongs on the dashboard. */
+    private String amount(OutboxEvent event) {
+        String payload = event.getPayload();
+        if (payload == null || payload.isBlank() || payload.length() > 8192) {
+            return "";
+        }
+        try {
+            JsonNode node = objectMapper.readTree(payload);
+            JsonNode amount = node == null ? null : node.get("totalAmount");
+            if (amount != null && amount.isNumber() && amount.asText().matches("[0-9]{1,12}(\\.[0-9]{1,2})?")) {
+                return " · ¥" + amount.decimalValue().setScale(2).toPlainString();
             }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException | ArithmeticException ignored) {
+            log.debug("[events] amount unavailable id={}", event.getId());
         }
-        StringBuilder sb = new StringBuilder(label);
-        if (event.getAggregateId() != null && !event.getAggregateId().isBlank()) {
-            sb.append(" · ").append(event.getAggregateId());
-        }
-        if (amount != null) {
-            sb.append(" · ¥").append(amount);
-        }
-        return sb.toString();
+        return "";
     }
 }

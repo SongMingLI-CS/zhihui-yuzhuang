@@ -80,4 +80,7 @@ public class User {
 
     /** 创建时间 */
     private LocalDateTime createdAt;
+
+    /** Incremented on account changes so older sessions cannot be reused. */
+    private Long securityRevision;
 }

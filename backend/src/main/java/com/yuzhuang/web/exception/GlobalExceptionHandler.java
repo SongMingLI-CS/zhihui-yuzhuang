@@ -10,7 +10,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
-import org.springframework.validation.FieldError;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingPathVariableException;
@@ -22,8 +21,6 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
-import java.util.Objects;
-import java.util.stream.Collectors;
 
 /**
  * 全局异常处理器：将各类异常统一转换为契约 {@link ApiResponse}。
@@ -44,21 +41,15 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleBusinessException(BusinessException ex) {
         ResultCode rc = ResultCode.ofCode(ex.getCode());
         HttpStatus status = (rc != null) ? rc.getHttpStatus() : HttpStatus.OK;
-        log.warn("[business] code={}, message={}, requestId={}",
-                ex.getCode(), ex.getMessage(), TraceContext.getRequestId());
+        log.warn("[business] code={}, requestId={}", ex.getCode(), TraceContext.getRequestId());
         return ResponseEntity.status(status).body(ApiResponse.fail(ex.getCode(), ex.getMessage()));
     }
 
     /** @RequestBody + @Valid 校验失败。 */
     @ExceptionHandler({MethodArgumentNotValidException.class, BindException.class})
     public ResponseEntity<ApiResponse<Void>> handleBindException(BindException ex) {
-        String detail = ex.getBindingResult().getFieldErrors().stream()
-                .map(FieldError::getDefaultMessage)
-                .filter(Objects::nonNull)
-                .distinct()
-                .collect(Collectors.joining("; "));
-        String message = detail.isBlank() ? ResultCode.PARAM_ERROR.getMessage() : "参数校验失败: " + detail;
-        log.warn("[param] message={}, requestId={}", message, TraceContext.getRequestId());
+        String message = ResultCode.PARAM_ERROR.getMessage();
+        log.warn("[param] invalid fields={} requestId={}", ex.getFieldErrorCount(), TraceContext.getRequestId());
         return error(ResultCode.PARAM_ERROR, HttpStatus.BAD_REQUEST, message);
     }
 
@@ -73,8 +64,7 @@ public class GlobalExceptionHandler {
             HttpRequestMethodNotSupportedException.class
     })
     public ResponseEntity<ApiResponse<Void>> handleRequestError(Exception ex) {
-        log.warn("[param] type={}, message={}, requestId={}",
-                ex.getClass().getSimpleName(), ex.getMessage(), TraceContext.getRequestId());
+        log.warn("[param] type={}, requestId={}", ex.getClass().getSimpleName(), TraceContext.getRequestId());
         return error(ResultCode.PARAM_ERROR, HttpStatus.BAD_REQUEST, null);
     }
 
@@ -88,7 +78,7 @@ public class GlobalExceptionHandler {
     /** 系统兜底。 */
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiResponse<Void>> handleException(Exception ex) {
-        log.error("[system] unexpected error, requestId={}", TraceContext.getRequestId(), ex);
+        log.error("[system] unexpected type={} requestId={}", ex.getClass().getSimpleName(), TraceContext.getRequestId());
         return error(ResultCode.SYSTEM_ERROR, HttpStatus.INTERNAL_SERVER_ERROR, null);
     }
 

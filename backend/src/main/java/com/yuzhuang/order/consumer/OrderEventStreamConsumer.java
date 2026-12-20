@@ -1,6 +1,7 @@
 package com.yuzhuang.order.consumer;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
+import com.yuzhuang.outbox.entity.OutboxEvent;
+import com.yuzhuang.outbox.service.DeliveryLedger;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yuzhuang.infrastructure.redis.RedisStreamConstants;
@@ -14,19 +15,19 @@ import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.data.redis.stream.StreamListener;
 import org.springframework.stereotype.Component;
 
-import java.util.Map;
+import org.springframework.data.domain.Range;
+import org.springframework.data.redis.connection.stream.RecordId;
+import org.springframework.scheduling.annotation.Scheduled;
 
-/**
- * 订单事件 Stream 消费者（订阅组 {@code group_order_dispatch}）。
- *
- * <p>At-least-once 投递下的消费语义：
- * <ul>
- *   <li>解析事件 → 执行派单/发货就绪业务（当前为日志打点模拟，真实实现接入仓储/物流子系统）；</li>
- *   <li>幂等回写 {@code Outbox → PROCESSED}（仅 PUBLISHED/PENDING 可流转，重复投递返回 0 无副作用）；</li>
- *   <li>最后向 Stream ACK：只有业务成功才 ACK，异常不回 ACK（消息保留 Pending Entries List，
- *       由容器/后续轮次重新投递）。</li>
- * </ul>
- */
+import java.time.Duration;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import static com.yuzhuang.infrastructure.redis.RedisStreamConstants.GROUP_ORDER_DISPATCH;
+import static com.yuzhuang.infrastructure.redis.RedisStreamConstants.STREAM_ORDER_EVENTS;
+
+/** Verifies the Outbox receipt. No shipping, billing or other downstream effect is implied. */
 @Slf4j
 @Component
 @ConditionalOnProperty(prefix = "yuzhuang.outbox", name = "enabled", havingValue = "true", matchIfMissing = false)
@@ -35,11 +36,13 @@ public class OrderEventStreamConsumer implements StreamListener<String, MapRecor
     private final StringRedisTemplate redisTemplate;
     private final OutboxEventMapper outboxEventMapper;
     private final ObjectMapper objectMapper;
+    private final DeliveryLedger ledger;
 
     @Autowired
     public OrderEventStreamConsumer(StringRedisTemplate redisTemplate,
                                     OutboxEventMapper outboxEventMapper,
-                                    ObjectMapper objectMapper) {
+                                    ObjectMapper objectMapper, DeliveryLedger ledger) {
+        this.ledger = ledger;
         this.redisTemplate = redisTemplate;
         this.outboxEventMapper = outboxEventMapper;
         this.objectMapper = objectMapper;
@@ -47,86 +50,127 @@ public class OrderEventStreamConsumer implements StreamListener<String, MapRecor
 
     /** 测试/手动触发便捷构造：使用默认 ObjectMapper。 */
     public OrderEventStreamConsumer(StringRedisTemplate redisTemplate, OutboxEventMapper outboxEventMapper) {
-        this(redisTemplate, outboxEventMapper, new ObjectMapper());
+        this(redisTemplate, outboxEventMapper, new ObjectMapper(), new DeliveryLedger(outboxEventMapper));
+    }
+
+    private static final Set<String> TYPES = Set.of("ORDER_CREATED", "ORDER_PAID", "ORDER_CANCELLED");
+    private static final int PAGE_SIZE = 50;
+    private static final Duration MIN_IDLE = Duration.ofSeconds(60);
+    private final String name = RedisStreamConstants.CONSUMER_PREFIX + UUID.randomUUID();
+    private String pendingCursor;
+
+    public String consumerName() {
+        return name;
     }
 
     @Override
     public void onMessage(MapRecord<String, String, Object> message) {
-        String recordId = message.getId() != null ? message.getId().getValue() : "-";
-        Map<String, Object> fields = message.getValue();
-        if (fields == null || fields.isEmpty()) {
-            log.error("[order-consumer] empty message body, ACK to avoid poison-pill, recordId={}", recordId);
-            acknowledge(message);
+        if (message == null || message.getId() == null || !STREAM_ORDER_EVENTS.equals(message.getStream())) {
+            log.warn("[order-consumer] unexpected stream or missing record id");
             return;
         }
-
-        Object eventIdValue = fields.get(RedisStreamConstants.FIELD_EVENT_ID);
-        if (eventIdValue == null) {
-            log.error("[order-consumer] missing eventId field, ACK to avoid poison-pill, recordId={}", recordId);
-            acknowledge(message);
-            return;
-        }
-
-        Long eventId;
+        RecordId record = message.getId();
         try {
-            eventId = Long.valueOf(String.valueOf(eventIdValue));
-        } catch (NumberFormatException e) {
-            log.error("[order-consumer] invalid eventId=[{}], ACK to avoid poison-pill, recordId={}",
-                    eventIdValue, recordId);
-            acknowledge(message);
-            return;
-        }
-
-        Object payload = fields.get(RedisStreamConstants.FIELD_PAYLOAD);
-        try {
-            // ---- 派单业务：当前为打点模拟（真实实现：合作社自提 / 物流发货就绪单下发仓储调度子系统） ----
-            String orderNo = resolveOrderNo(payload);
-            log.info("已为订单 {} 生成合作社自提/物流发货就绪单，outboxEventId={}，streamRecordId={}",
-                    orderNo, eventId, recordId);
-
-            // 幂等回写：仅 PUBLISHED/PENDING → PROCESSED；At-least-once 重放时返回 0，无重复副作用
-            outboxEventMapper.markProcessed(eventId);
-
-            // 业务成功才 ACK：从本组 Pending Entries List 移除，避免重复投递
-            acknowledge(message);
-            log.info("[order-consumer] processed & ACKed outboxEventId={}, recordId={}", eventId, recordId);
-        } catch (Exception e) {
-            // 不回 ACK：消息留于 PEL，等待重新投递（At-least-once 保证不丢）
-            log.error("[order-consumer] process failed, WILL REDELIVER, outboxEventId={}, recordId={}",
-                    eventId, recordId, e);
+            var fields = message.getValue();
+            var value = fields == null ? null : fields.get(RedisStreamConstants.FIELD_EVENT_ID);
+            long eventId;
+            try {
+                eventId = Long.parseLong(String.valueOf(value));
+                if (eventId <= 0) throw new NumberFormatException();
+            } catch (NumberFormatException invalid) {
+                quarantine(record, null, "invalid_event_id");
+                return;
+            }
+            OutboxEvent row = outboxEventMapper.selectById(eventId);
+            if (row == null) {
+                quarantine(record, eventId, "missing_outbox");
+                return;
+            }
+            if (!matches(row, fields.get(RedisStreamConstants.FIELD_PAYLOAD))) {
+                quarantine(record, eventId, "payload_mismatch");
+                return;
+            }
+            if (!ledger.receive(row, record.getValue())) {
+                log.warn("[order-consumer] not yet confirmed id={} state={}", eventId, row.getStatus());
+                return;
+            }
+            acknowledge(record);
+        } catch (RuntimeException error) {
+            log.warn("[order-consumer] retain pending record={} type={}", record, error.getClass().getSimpleName());
         }
     }
 
-    /** 从事件载荷解析订单号（payload JSON 的 orderNo 字段），尽力而为。 */
-    private String resolveOrderNo(Object payload) {
-        if (payload == null) {
-            return "UNKNOWN";
+    private boolean matches(OutboxEvent row, Object raw) {
+        if (!"ORDER".equals(row.getAggregateType()) || row.getEventType() == null
+                || !TYPES.contains(row.getEventType()) || !(raw instanceof String payload)
+                || !payload.equals(row.getPayload())) {
+            return false;
         }
-        String raw = String.valueOf(payload);
         try {
-            JsonNode node = objectMapper.readTree(raw);
-            JsonNode orderNo = node.get("orderNo");
-            if (orderNo != null && orderNo.isTextual()) {
-                return orderNo.asText();
-            }
-            JsonNode aggregateId = node.get("aggregateId");
-            if (aggregateId != null && aggregateId.isTextual()) {
-                return aggregateId.asText();
-            }
-        } catch (JsonProcessingException ignored) {
-            // payload 非 JSON（异常数据）时仅用于日志，不影响已下单业务幂等回写
+            JsonNode data = objectMapper.readTree(payload);
+            return data != null && data.isObject()
+                    && row.getEventType().equals(data.path("eventType").textValue())
+                    && row.getTenantId().equals(data.path("tenantId").textValue())
+                    && row.getAggregateId().equals(data.path("orderNo").textValue());
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+            return false;
         }
-        return raw.length() > 64 ? raw.substring(0, 64) : raw;
     }
 
-    private void acknowledge(MapRecord<String, String, Object> message) {
+    private void quarantine(RecordId original, Long eventId, String reason) {
+        ledger.quarantine(original.getValue(), eventId, reason);
+        // Never copy untrusted payloads to the diagnostic stream. On XACK failure a
+        // quarantine receipt may repeat. Its stable key is the original record id.
+        var receipt = redisTemplate.opsForStream().add(RedisStreamConstants.QUARANTINE,
+                Map.of("recordId", original.getValue(), "reason", reason));
+        if (receipt != null) {
+            log.warn("[order-consumer] quarantined record={} reason={}", original, reason);
+            acknowledge(original);
+        } else {
+            log.error("[order-consumer] quarantine unconfirmed record={}", original);
+        }
+    }
+
+    private void acknowledge(RecordId record) {
+        Long count = redisTemplate.opsForStream().acknowledge(STREAM_ORDER_EVENTS, GROUP_ORDER_DISPATCH, record);
+        if (!Long.valueOf(1L).equals(count)) {
+            log.warn("[order-consumer] ACK unconfirmed record={}", record);
+        }
+    }
+
+    /** Scan one bounded page per poll. A fresh or poisoned first page cannot starve later entries. */
+    @Scheduled(fixedDelayString = "${yuzhuang.outbox.recovery-interval-ms:10000}")
+    public synchronized void recoverPending() {
         try {
-            StreamOperations<String, Object, Object> streamOps = redisTemplate.opsForStream();
-            streamOps.acknowledge(RedisStreamConstants.STREAM_ORDER_EVENTS,
-                    RedisStreamConstants.GROUP_ORDER_DISPATCH, message.getId());
-        } catch (Exception e) {
-            log.warn("[order-consumer] ACK failed, message will be redelivered, recordId={}, cause={}",
-                    message.getId() != null ? message.getId().getValue() : "-", e.toString());
+            StreamOperations<String, Object, Object> ops = redisTemplate.opsForStream();
+            // Redis 5 accepts inclusive XPENDING boundaries. Fetch one extra item
+            // because the previous boundary may still be pending or already ACKed.
+            String previous = pendingCursor;
+            Range<String> range = previous == null ? Range.unbounded()
+                    : Range.rightUnbounded(Range.Bound.inclusive(previous));
+            var pending = ops.pending(STREAM_ORDER_EVENTS, GROUP_ORDER_DISPATCH, range,
+                    previous == null ? PAGE_SIZE : PAGE_SIZE + 1L);
+            if (pending == null || pending.isEmpty()) {
+                pendingCursor = null;
+                return;
+            }
+            var page = pending.stream()
+                    .filter(item -> !item.getIdAsString().equals(previous))
+                    .limit(PAGE_SIZE).toList();
+            pendingCursor = page.size() < PAGE_SIZE ? null : page.get(page.size() - 1).getIdAsString();
+            RecordId[] abandoned = page.stream()
+                    .filter(item -> item.getElapsedTimeSinceLastDelivery().compareTo(MIN_IDLE) >= 0)
+                    .map(item -> item.getId()).toArray(RecordId[]::new);
+            if (abandoned.length == 0) return;
+            var records = ops.claim(STREAM_ORDER_EVENTS, GROUP_ORDER_DISPATCH, name, MIN_IDLE, abandoned);
+            if (records == null) return;
+            for (var record : records) {
+                Map<String,Object> fields = new java.util.HashMap<>();
+                record.getValue().forEach((key, val) -> fields.put(String.valueOf(key), val));
+                onMessage(MapRecord.create(STREAM_ORDER_EVENTS, fields).withId(record.getId()));
+            }
+        } catch (RuntimeException failure) {
+            log.warn("[order-consumer] recovery deferred type={}", failure.getClass().getSimpleName());
         }
     }
 }

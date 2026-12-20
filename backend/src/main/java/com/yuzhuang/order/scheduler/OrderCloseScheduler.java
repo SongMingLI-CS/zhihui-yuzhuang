@@ -38,7 +38,7 @@ public class OrderCloseScheduler {
             }
         } catch (Exception e) {
             // 单轮失败记录日志，下一轮继续扫描（幂等状态门保证不重复回补）
-            log.error("[order-close] scheduler scan failed, will retry next round", e);
+            log.error("[order-close] scheduler scan failed type={}", e.getClass().getSimpleName());
         }
     }
 }

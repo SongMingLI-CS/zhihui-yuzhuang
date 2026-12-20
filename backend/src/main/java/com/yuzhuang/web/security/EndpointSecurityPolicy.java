@@ -16,7 +16,7 @@ import java.util.Set;
  *   <li><b>PUBLIC</b>：匿名可访问（健康探针、登录、C 端商品读/下单）；</li>
  *   <li><b>AUTHENTICATED</b>：任意有效令牌（本人信息、改密）；</li>
  *   <li><b>ROLES</b>：仅列出的角色可访问（其余 403 + A1003）；</li>
- *   <li>未命中任何规则的 {@code /api/v1/**}：默认要求已认证（deny-by-default）。</li>
+ *   <li>未命中任何规则的 {@code /api/v1/**}：默认拒绝。</li>
  * </ul>
  *
  * <p>策略只做“能否调用该端点”的门禁；行级数据范围（本租户 / 政府授权区域 / global 目录）
@@ -72,6 +72,7 @@ public class EndpointSecurityPolicy {
             new Rule("POST", "/api/v1/orders/checkout", Access.PUBLIC, EMPTY),
             new Rule("GET", "/api/v1/shops/**", Access.PUBLIC, EMPTY),
             // ---------- 消费者订单查询凭证（仅凭订单号 + 查询口令；服务层校验，见阶段 E）
+            new Rule("POST", "/api/v1/orders/guest/recover", Access.PUBLIC, EMPTY),
             new Rule("POST", "/api/v1/orders/guest/lookup", Access.PUBLIC, EMPTY),
             new Rule("POST", "/api/v1/orders/guest/list", Access.PUBLIC, EMPTY),
             new Rule("POST", "/api/v1/orders/guest/cancel", Access.PUBLIC, EMPTY),
@@ -91,6 +92,7 @@ public class EndpointSecurityPolicy {
             // ---------- 商品管理写（商家/村委/平台）----------
             new Rule("POST", "/api/v1/products", Access.ROLES, OPS),
             new Rule("PUT", "/api/v1/products/*", Access.ROLES, OPS),
+            new Rule("PUT", "/api/v1/products/*/profile", Access.ROLES, OPS),
             new Rule("PATCH", "/api/v1/products/*/status", Access.ROLES, OPS),
 
             // ---------- 商家工作台（含草稿/下架商品可见）----------
@@ -103,6 +105,7 @@ public class EndpointSecurityPolicy {
             // ---------- 订单查询与履约（农户不可读全租户订单）----------
             new Rule("GET", "/api/v1/orders", Access.ROLES, OPS),
             new Rule("GET", "/api/v1/orders/*", Access.ROLES, OPS),
+            new Rule("POST", "/api/v1/orders/*/start-picking", Access.ROLES, OPS),
             new Rule("POST", "/api/v1/orders/*/ship", Access.ROLES, OPS),
             new Rule("POST", "/api/v1/orders/*/mark-ready", Access.ROLES, OPS),
             new Rule("POST", "/api/v1/orders/*/recover", Access.ROLES, OPS),
@@ -127,7 +130,7 @@ public class EndpointSecurityPolicy {
      *
      * @param method HTTP 方法
      * @param path   请求路径
-     * @return 命中的规则；未命中返回 {@code null}（调用方按“默认需认证”处理）
+     * @return 命中的规则；未命中返回 {@code null}（调用方默认拒绝）
      */
     public Rule resolve(String method, String path) {
         for (Rule rule : RULES) {

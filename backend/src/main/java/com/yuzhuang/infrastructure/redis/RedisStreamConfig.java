@@ -20,6 +20,7 @@ import org.springframework.util.ErrorHandler;
 import java.time.Duration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.springframework.beans.factory.annotation.Qualifier;
 
 /**
  * Redis Streams 基础设施装配（订单域 Outbox 可靠投递）。
@@ -40,16 +41,20 @@ import java.util.concurrent.Executors;
 @ConditionalOnProperty(prefix = "yuzhuang.outbox", name = "enabled", havingValue = "true", matchIfMissing = false)
 public class RedisStreamConfig {
 
-    /**
-     * Stream 监听容器 Bean：先确保 Stream/消费者组存在，再注册消费者并启动。
-     *
-     * <p>{@code destroyMethod = "stop"} 保证应用优雅停机时容器释放订阅。
-     */
+    @Bean(destroyMethod = "shutdownNow")
+    public ExecutorService orderStreamExecutor() {
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "outbox-stream-consumer");
+            t.setDaemon(true);
+            return t;
+        });
+    }
     @SuppressWarnings("unchecked")
     @Bean(destroyMethod = "stop")
     public StreamMessageListenerContainer<String, MapRecord<String, String, Object>> orderEventStreamContainer(
             RedisConnectionFactory connectionFactory,
             StringRedisTemplate stringRedisTemplate,
+            @Qualifier("orderStreamExecutor") ExecutorService consumerExecutor,
             OrderEventStreamConsumer orderEventStreamConsumer) {
 
         ensureConsumerGroup(stringRedisTemplate);
@@ -59,11 +64,6 @@ public class RedisStreamConfig {
         @SuppressWarnings("unchecked")
         RedisSerializer<Object> stringValueSerializer = (RedisSerializer<Object>) (RedisSerializer<?>) StringRedisSerializer.UTF_8;
 
-        ExecutorService consumerExecutor = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "outbox-stream-consumer");
-            t.setDaemon(true);
-            return t;
-        });
 
         // 说明：OptionsBuilder 的 keySerializer/hashKeySerializer/hashValueSerializer 各自
         // 重建泛型（重定型），javac 对长链的 target-type 推导不稳定，此处经 raw 中转 + 一次性
@@ -85,43 +85,56 @@ public class RedisStreamConfig {
         StreamMessageListenerContainer<String, MapRecord<String, String, Object>> container =
                 StreamMessageListenerContainer.create(connectionFactory, options);
 
-        container.receive(
-                Consumer.from(RedisStreamConstants.GROUP_ORDER_DISPATCH, RedisStreamConstants.CONSUMER_BACKEND),
-                StreamOffset.create(RedisStreamConstants.STREAM_ORDER_EVENTS, ReadOffset.lastConsumed()),
-                orderEventStreamConsumer);
+        var request = StreamMessageListenerContainer.StreamReadRequest.builder(
+                        StreamOffset.create(RedisStreamConstants.STREAM_ORDER_EVENTS, ReadOffset.lastConsumed()))
+                .consumer(Consumer.from(RedisStreamConstants.GROUP_ORDER_DISPATCH,
+                        orderEventStreamConsumer.consumerName()))
+                .autoAcknowledge(false)
+                .cancelOnError(error -> false)
+                .errorHandler(streamErrorHandler())
+                .build();
+        container.register(request, orderEventStreamConsumer);
 
         container.start();
         log.info("[redis-stream] listener container started: stream={}, group={}, consumer={}",
                 RedisStreamConstants.STREAM_ORDER_EVENTS,
                 RedisStreamConstants.GROUP_ORDER_DISPATCH,
-                RedisStreamConstants.CONSUMER_BACKEND);
+                orderEventStreamConsumer.consumerName());
         return container;
     }
 
     /** 消费者轮询循环兜底错误处理（不影响消息本身，防止未知异常终止线程）。 */
     private ErrorHandler streamErrorHandler() {
-        return t -> log.error("[redis-stream] consumer loop error", t);
+        return t -> {
+            log.error("[redis-stream] listener error type={}", t.getClass().getSimpleName());
+            // Avoid a hot retry loop on an unavailable broker.
+            try {
+                Thread.sleep(1000L);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        };
     }
 
-    /**
-     * 幂等创建 Stream 与消费者组：{@code XGROUP CREATE stream group $ MKSTREAM}。
-     *
-     * <p>组已存在（BUSYGROUP）视为正常；连接类异常在启动期仅告警，
-     * 后续由消费链路自行容错恢复，不阻断应用启动。
-     */
+    /** New groups replay the retained backlog. Existing group offsets are never changed. */
     private void ensureConsumerGroup(StringRedisTemplate stringRedisTemplate) {
         try {
             String result = stringRedisTemplate.execute((RedisCallback<String>) connection ->
                     connection.streamCommands().xGroupCreate(
                             RedisSerializer.string().serialize(RedisStreamConstants.STREAM_ORDER_EVENTS),
                             RedisStreamConstants.GROUP_ORDER_DISPATCH,
-                            ReadOffset.latest(),
+                            ReadOffset.from("0-0"),
                             true));
-            log.info("[redis-stream] consumer group ensured: stream={}, group={}, result={}",
-                    RedisStreamConstants.STREAM_ORDER_EVENTS, RedisStreamConstants.GROUP_ORDER_DISPATCH, result);
-        } catch (Exception e) {
-            log.warn("[redis-stream] xgroup create skipped (group already exists or Redis temporarily unavailable): {}",
-                    e.getMessage());
+            if (!"OK".equals(result)) {
+                throw new IllegalStateException("Missing group creation receipt");
+            }
+        } catch (RuntimeException error) {
+            for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+                if (cause.getMessage() != null && cause.getMessage().contains("BUSYGROUP")) {
+                    return;
+                }
+            }
+            throw new IllegalStateException("Order stream group unavailable (" + error.getClass().getSimpleName() + ")");
         }
     }
 }

@@ -58,6 +58,10 @@ public class OutboxEvent {
 
     /** 持有租约的发布实例标识（诊断用） */
     private String instanceId;
+    private Long deliveryGeneration;
+    private String streamId;
+    private LocalDateTime publishedAt;
+    private LocalDateTime nextAttemptAt;
 
     /** 创建时间 */
     private LocalDateTime createdAt;

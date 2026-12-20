@@ -27,7 +27,7 @@ public class DbHealthService implements HealthService {
             }
             return new HealthInfo(HealthInfo.STATUS_DOWN, HealthInfo.STATUS_DOWN);
         } catch (DataAccessException e) {
-            log.error("[health] database health check failed, requestId present in MDC", e);
+            log.error("[health] database health check failed type={}", e.getClass().getSimpleName());
             return new HealthInfo(HealthInfo.STATUS_DOWN, HealthInfo.STATUS_DOWN);
         }
     }

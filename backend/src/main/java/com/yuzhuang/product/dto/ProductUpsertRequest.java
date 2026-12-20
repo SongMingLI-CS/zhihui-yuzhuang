@@ -43,4 +43,11 @@ public class ProductUpsertRequest {
 
     /** 商品状态（ON_SALE 在售 / OFF_SHELF 下架，缺省 ON_SALE） */
     private String status;
+
+    @Min(0)
+    private Integer version;
+
+    public ProductUpsertRequest(String skuCode, String spuName, BigDecimal price, Integer stock, String status) {
+        this(skuCode, spuName, price, stock, status, null);
+    }
 }

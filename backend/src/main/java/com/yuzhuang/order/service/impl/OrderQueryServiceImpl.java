@@ -117,6 +117,7 @@ public class OrderQueryServiceImpl implements OrderQueryService {
     /** 实体 → 列表摘要。 */
     private OrderSummaryResponse toSummary(Order order) {
         return OrderSummaryResponse.builder()
+                .paymentRecorded(order.hasPaymentRecord())
                 .orderNo(order.getOrderNo())
                 .orderSource(order.getOrderSource().name())
                 .totalAmount(order.getTotalAmount())

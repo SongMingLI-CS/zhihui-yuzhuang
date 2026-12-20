@@ -29,7 +29,9 @@ public interface DashboardReportMapper {
             + "COALESCE(SUM(CASE WHEN created_at >= #{todayStart} "
             + "         AND status <> 'CANCELLED' THEN total_amount ELSE 0 END), 0) AS today_sales, "
             + "SUM(CASE WHEN status = 'STOCK_CONFIRMED' AND paid_at IS NULL THEN 1 ELSE 0 END) AS pending_pay_orders, "
-            + "SUM(CASE WHEN fulfillment_status = 'READY' THEN 1 ELSE 0 END) AS ready_ship_orders "
+            + "SUM(CASE WHEN fulfillment_status = 'READY' AND status = 'PROCESSING' AND paid_at IS NOT NULL "
+            + "AND LENGTH(TRIM(pay_channel)) > 0 AND LENGTH(TRIM(pay_trade_no)) > 0 "
+            + "THEN 1 ELSE 0 END) AS ready_ship_orders "
             + "FROM t_order WHERE tenant_id = #{tenantId}")
     DashboardSummaryResponse.TotalsRow loadTotals(@Param("tenantId") String tenantId,
                                                   @Param("todayStart") LocalDateTime todayStart);
@@ -62,7 +64,7 @@ public interface DashboardReportMapper {
             + "COALESCE(SUM(oi.subtotal), 0) AS sales_amount "
             + "FROM t_order_item oi "
             + "JOIN t_order o ON o.order_no = oi.order_no "
-            + "LEFT JOIN t_product_sku p ON p.id = oi.sku_id "
+            + "LEFT JOIN t_product_sku p ON p.id = oi.sku_id AND p.tenant_id IN (o.tenant_id, 'global') "
             + "WHERE o.tenant_id = #{tenantId} AND o.status <> 'CANCELLED' "
             + "GROUP BY oi.sku_id, p.spu_name "
             + "ORDER BY sales_amount DESC, oi.sku_id ASC "

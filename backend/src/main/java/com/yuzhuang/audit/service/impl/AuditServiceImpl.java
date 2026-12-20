@@ -6,6 +6,8 @@ import com.yuzhuang.audit.service.AuditService;
 import com.yuzhuang.auth.context.AuthContext;
 import com.yuzhuang.auth.context.AuthPrincipal;
 import com.yuzhuang.common.context.TenantContext;
+import com.yuzhuang.common.enums.ResultCode;
+import com.yuzhuang.common.exception.BusinessException;
 import com.yuzhuang.common.trace.TraceContext;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -28,8 +30,17 @@ public class AuditServiceImpl implements AuditService {
     @Override
     public void record(String action, String targetType, String targetId, String detail, boolean success) {
         try {
+            recordRequired(action, targetType, targetId, detail, success);
+        } catch (BusinessException failed) {
+            log.error("[audit] write failed action={}", action);
+        }
+    }
+
+    @Override
+    public void recordRequired(String action, String targetType, String targetId, String detail, boolean success) {
+        try {
             AuthPrincipal principal = AuthContext.get();
-            AuditLog log = AuditLog.builder()
+            AuditLog entry = AuditLog.builder()
                     .tenantId(tenantId(principal))
                     .actorUserId(principal == null ? null : principal.getUserId())
                     .actorUsername(principal == null ? null : principal.getUsername())
@@ -42,10 +53,12 @@ public class AuditServiceImpl implements AuditService {
                     .result(success ? "SUCCESS" : "FAILED")
                     .createdAt(LocalDateTime.now())
                     .build();
-            auditLogMapper.insert(log);
-        } catch (Exception ex) {
-            // 审计失败不阻断业务，但必须记录到应用日志
-            log.error("[audit] 审计日志写入失败 action={} target={}/{}", action, targetType, targetId, ex);
+            if (auditLogMapper.insert(entry) != 1) {
+                throw new IllegalStateException("Missing audit receipt");
+            }
+        } catch (RuntimeException failed) {
+            log.error("[audit] unavailable action={} type={}", action, failed.getClass().getSimpleName());
+            throw new BusinessException(ResultCode.DEPENDENT_SERVICE_ERROR, "审计记录不可用，操作已中止");
         }
     }
 

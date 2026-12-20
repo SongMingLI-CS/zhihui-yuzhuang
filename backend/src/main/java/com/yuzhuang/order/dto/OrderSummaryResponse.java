@@ -35,6 +35,8 @@ public class OrderSummaryResponse {
     /** 履约状态（出库流水维度） */
     private String fulfillmentStatus;
 
+    private boolean paymentRecorded;
+
     /** 收货人姓名 */
     private String recipientName;
 

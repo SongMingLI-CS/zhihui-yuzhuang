@@ -46,7 +46,7 @@ public class GovScopeService {
 
         /** 命中租户是否在授权范围内。 */
         public boolean allows(String tenantId) {
-            return all || (tenantId != null && tenantIds.contains(tenantId));
+            return tenantId != null && tenantIds.contains(tenantId);
         }
     }
 
@@ -57,7 +57,7 @@ public class GovScopeService {
         }
         String role = principal.getRole();
         if (UserRole.PLATFORM_ADMIN.name().equals(role)) {
-            return new ScopeResolution(true, Set.of(), "平台管理员：全平台");
+            return new ScopeResolution(true, activeBusinesses(null), "平台管理员：全部启用的业务租户");
         }
         if (UserRole.VILLAGE.name().equals(role)) {
             return new ScopeResolution(false, Set.of(principal.getTenantId()), "村委：本租户");
@@ -67,6 +67,9 @@ public class GovScopeService {
             return new ScopeResolution(false, Set.of(), "无治理授权");
         }
 
+        if (principal.getUserId() == null) {
+            throw new BusinessException(ResultCode.UNAUTHORIZED);
+        }
         List<GovScope> scopes = govScopeMapper.selectList(new LambdaQueryWrapper<GovScope>()
                 .eq(GovScope::getUserId, principal.getUserId()));
         if (scopes.isEmpty()) {
@@ -79,7 +82,7 @@ public class GovScopeService {
             String type = scope.getScopeType() == null ? "" : scope.getScopeType().toUpperCase();
             String value = scope.getScopeValue();
             switch (type) {
-                case SCOPE_ALL -> all = true;
+                case SCOPE_ALL -> all |= "*".equals(value);
                 case SCOPE_TENANT -> {
                     if (value != null && !value.isBlank()) {
                         tenantIds.add(value.trim());
@@ -89,9 +92,22 @@ public class GovScopeService {
                 default -> { /* 未知范围类型忽略 */ }
             }
         }
-        String desc = all ? "政府：全区域（显式 ALL 授权）"
-                : "政府：授权 " + tenantIds.size() + " 个租户";
-        return new ScopeResolution(all, tenantIds, desc);
+        Set<String> authorized = activeBusinesses(all ? null : tenantIds);
+        String desc = all ? "政府：全部启用的业务租户（显式 ALL 授权）"
+                : "政府：授权 " + authorized.size() + " 个启用的业务租户";
+        return new ScopeResolution(all, authorized, desc);
+    }
+
+    private Set<String> activeBusinesses(Set<String> requested) {
+        if (requested != null && requested.isEmpty()) return Set.of();
+        var query = new LambdaQueryWrapper<Tenant>().select(Tenant::getTenantId)
+                .eq(Tenant::getStatus, "ACTIVE")
+                .ne(Tenant::getTenantType, "PLATFORM")
+                .ne(Tenant::getTenantId, "global");
+        if (requested != null) query.in(Tenant::getTenantId, requested);
+        Set<String> ids = new LinkedHashSet<>();
+        for (Tenant tenant : tenantMapper.selectList(query)) ids.add(tenant.getTenantId());
+        return Set.copyOf(ids);
     }
 
     /** 按区域解析租户集合（region 或 parent_region 命中）。 */
@@ -101,13 +117,13 @@ public class GovScopeService {
             return result;
         }
         String value = region.trim();
-        List<Tenant> tenants = tenantMapper.selectList(new LambdaQueryWrapper<Tenant>());
+        List<Tenant> tenants = tenantMapper.selectList(new LambdaQueryWrapper<Tenant>()
+                .eq(Tenant::getStatus, "ACTIVE")
+                .ne(Tenant::getTenantType, "PLATFORM")
+                .ne(Tenant::getTenantId, "global")
+                .and(q -> q.eq(Tenant::getParentRegion, value).or().eq(Tenant::getRegion, value)));
         for (Tenant tenant : tenants) {
-            boolean match = value.equals(tenant.getParentRegion())
-                    || (tenant.getRegion() != null && tenant.getRegion().contains(value));
-            if (match) {
-                result.add(tenant.getTenantId());
-            }
+            result.add(tenant.getTenantId());
         }
         return result;
     }

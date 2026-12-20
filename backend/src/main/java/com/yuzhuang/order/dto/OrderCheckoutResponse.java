@@ -38,4 +38,7 @@ public class OrderCheckoutResponse {
      * {@code orderNo + queryToken}；服务端仅保存其哈希，无法反查。
      */
     private String queryToken;
+
+    /** True only when the same purchase intent returned an existing order. */
+    private boolean replayed;
 }

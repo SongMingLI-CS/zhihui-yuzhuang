@@ -39,7 +39,4 @@ public class EventItem {
 
     /** 事件发生时间（ISO 字符串） */
     private String createdAt;
-
-    /** 事件载荷（JSON，已截断至 1000 字符，仅授权角色可见） */
-    private String payload;
 }

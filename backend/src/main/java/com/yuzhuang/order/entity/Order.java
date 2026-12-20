@@ -98,4 +98,11 @@ public class Order {
 
     /** 创建时间 */
     private LocalDateTime createdAt;
+
+    /** Internal bookkeeping evidence only. No external settlement is inferred. */
+    public boolean hasPaymentRecord() {
+        return status == OrderStatus.PROCESSING && paidAt != null
+                && payChannel != null && !payChannel.isBlank()
+                && payTradeNo != null && !payTradeNo.isBlank();
+    }
 }

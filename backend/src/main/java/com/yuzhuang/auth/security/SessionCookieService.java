@@ -125,12 +125,15 @@ public class SessionCookieService {
         if (cookies == null) {
             return null;
         }
+        String found = null;
         for (Cookie cookie : cookies) {
             if (name.equals(cookie.getName())) {
-                return cookie.getValue();
+                // Blank is distinct from absent: fail closed on duplicate or empty values.
+                if (found != null || cookie.getValue() == null) return "";
+                found = cookie.getValue();
             }
         }
-        return null;
+        return found;
     }
 
     private static String newCsrfToken() {

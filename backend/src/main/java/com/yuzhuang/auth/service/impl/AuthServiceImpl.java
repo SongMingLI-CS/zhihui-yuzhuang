@@ -70,14 +70,9 @@ public class AuthServiceImpl implements AuthService {
             throw new BusinessException(ResultCode.FORBIDDEN, "账号已被停用，请联系管理员");
         }
 
-        // 登录成功：清零失败计数、记录登录时间
-        User update = new User();
-        update.setId(user.getId());
-        update.setFailedLoginCount(0);
-        update.setLockedUntil(null);
-        update.setLastLoginAt(LocalDateTime.now());
-        update.setUpdatedAt(LocalDateTime.now());
-        userMapper.updateById(update);
+        if (userMapper.successfulLogin(user.getId(), user.getSecurityRevision(), LocalDateTime.now()) != 1) {
+            throw new BusinessException(ResultCode.UNAUTHORIZED);
+        }
 
         AuthPrincipal principal = AuthPrincipal.builder()
                 .userId(user.getId())
@@ -85,7 +80,11 @@ public class AuthServiceImpl implements AuthService {
                 .tenantId(user.getTenantId())
                 .role(user.getRole().name())
                 .displayName(user.getDisplayName())
+                .securityRevision(user.getSecurityRevision())
                 .build();
+        if (userMapper.sessionState(principal) == null) {
+            throw new BusinessException(ResultCode.UNAUTHORIZED);
+        }
         String token = jwtService.generateToken(principal);
 
         return AuthLoginResponse.builder()
@@ -103,7 +102,7 @@ public class AuthServiceImpl implements AuthService {
             throw new BusinessException(ResultCode.UNAUTHORIZED);
         }
         User user = userMapper.selectById(principal.getUserId());
-        if (user == null) {
+        if (!sameSession(user, principal)) {
             throw new BusinessException(ResultCode.UNAUTHORIZED);
         }
         if (!PasswordEncoder.matches(request.getCurrentPassword(), user.getPasswordHash())) {
@@ -117,13 +116,10 @@ public class AuthServiceImpl implements AuthService {
             throw new BusinessException(ResultCode.PASSWORD_POLICY_VIOLATION, "新密码不得与当前密码相同");
         }
 
-        User update = new User();
-        update.setId(user.getId());
-        update.setPasswordHash(PasswordEncoder.encode(request.getNewPassword()));
-        update.setMustChangePassword(false);
-        update.setPasswordUpdatedAt(LocalDateTime.now());
-        update.setUpdatedAt(LocalDateTime.now());
-        userMapper.updateById(update);
+        if (userMapper.revisePassword(user.getId(), principal.getSecurityRevision(),
+                PasswordEncoder.encode(request.getNewPassword()), false, LocalDateTime.now()) != 1) {
+            throw new BusinessException(ResultCode.UNAUTHORIZED);
+        }
     }
 
     @Override
@@ -132,23 +128,24 @@ public class AuthServiceImpl implements AuthService {
             throw new BusinessException(ResultCode.UNAUTHORIZED);
         }
         User user = userMapper.selectById(principal.getUserId());
-        if (user == null) {
+        if (!sameSession(user, principal)) {
             throw new BusinessException(ResultCode.UNAUTHORIZED);
         }
         return toUserInfo(user);
     }
 
     /** 失败计数 +1；达阈值写 lockedUntil。 */
+    private boolean sameSession(User user, AuthPrincipal principal) {
+        return user != null && ACTIVE.equals(user.getStatus())
+                && principal.getSecurityRevision() != null
+                && principal.getSecurityRevision().equals(user.getSecurityRevision())
+                && userMapper.sessionState(principal) != null;
+    }
+
     private void registerFailedAttempt(User user) {
-        int failed = (user.getFailedLoginCount() == null ? 0 : user.getFailedLoginCount()) + 1;
-        User update = new User();
-        update.setId(user.getId());
-        update.setFailedLoginCount(failed);
-        if (failed >= MAX_FAILED_ATTEMPTS) {
-            update.setLockedUntil(LocalDateTime.now().plusMinutes(LOCK_MINUTES));
-        }
-        update.setUpdatedAt(LocalDateTime.now());
-        userMapper.updateById(update);
+        LocalDateTime now = LocalDateTime.now();
+        userMapper.failedLogin(user.getId(), user.getSecurityRevision(), now,
+                now.plusMinutes(LOCK_MINUTES), MAX_FAILED_ATTEMPTS);
     }
 
     private UserInfoResponse toUserInfo(User user) {
@@ -158,6 +155,7 @@ public class AuthServiceImpl implements AuthService {
                 .displayName(user.getDisplayName())
                 .tenantId(user.getTenantId())
                 .role(user.getRole().name())
+                .mustChangePassword(Boolean.TRUE.equals(user.getMustChangePassword()))
                 .build();
     }
 }

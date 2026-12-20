@@ -36,10 +36,6 @@ public class ProductAdminServiceImpl implements ProductAdminService {
     private static final String DEFAULT_TENANT_ID = "global";
     private static final String STATUS_ON_SALE = "ON_SALE";
     private static final String STATUS_OFF_SHELF = "OFF_SHELF";
-    private static final String IMAGE_URL_PREFIX = "https://cdn.yuzhuang.example/specialty/";
-    private static final String IMAGE_URL_SUFFIX = ".jpg";
-    private static final String DESCRIPTION_PREFIX = "于庄原产地直发 · ";
-    private static final String DESCRIPTION_SUFFIX = "，传统工艺，地道风味";
 
     private final ProductSkuMapper productSkuMapper;
     private final AuditService auditService;
@@ -88,37 +84,36 @@ public class ProductAdminServiceImpl implements ProductAdminService {
     @Override
     public ProductSkuResponse updateProduct(Long id, ProductUpsertRequest request, String tenantId) {
         ProductSku sku = getOrThrow(id, tenantId);
-        sku.setSkuCode(request.getSkuCode().trim());
-        sku.setSpuName(request.getSpuName().trim());
-        sku.setPrice(request.getPrice());
-        sku.setStock(request.getStock());
-        sku.setStatus(normalizeStatus(request.getStatus()));
+        if (request.getVersion() == null || !request.getVersion().equals(sku.getVersion())) {
+            throw new BusinessException(ResultCode.PRODUCT_VERSION_CONFLICT);
+        }
         try {
-            int updated = productSkuMapper.update(sku,
-                    new LambdaUpdateWrapper<ProductSku>().eq(ProductSku::getId, id));
-            if (updated != 1) {
-                throw new BusinessException(ResultCode.NOT_FOUND, "商品不存在或已被移除");
-            }
+            int updated = productSkuMapper.update(null, versionGuard(sku)
+                    .set(ProductSku::getSkuCode, request.getSkuCode().trim())
+                    .set(ProductSku::getSpuName, request.getSpuName().trim())
+                    .set(ProductSku::getPrice, request.getPrice())
+                    .set(ProductSku::getStock, request.getStock())
+                    .set(ProductSku::getStatus, normalizeStatus(request.getStatus()))
+                    .set(ProductSku::getUpdatedAt, LocalDateTime.now()));
+            requireCurrent(updated);
         } catch (DuplicateKeyException ex) {
             throw new BusinessException(ResultCode.SKU_CODE_CONFLICT);
         }
         auditService.record("PRODUCT_UPDATE", "PRODUCT", String.valueOf(id),
                 "编辑商品 " + request.getSpuName() + "（价格/库存/状态）", true);
-        return toResponse(sku);
+        return toResponse(getOrThrow(id, tenantId));
     }
 
     @Override
     public ProductSkuResponse updateStatus(Long id, ProductStatusRequest request, String tenantId) {
         ProductSku sku = getOrThrow(id, tenantId);
         sku.setStatus(normalizeStatus(request.getStatus()));
-        int updated = productSkuMapper.update(sku,
-                new LambdaUpdateWrapper<ProductSku>().eq(ProductSku::getId, id));
-        if (updated != 1) {
-            throw new BusinessException(ResultCode.NOT_FOUND, "商品不存在或已被移除");
-        }
+        requireCurrent(productSkuMapper.update(null, versionGuard(sku)
+                .set(ProductSku::getStatus, sku.getStatus())
+                .set(ProductSku::getUpdatedAt, LocalDateTime.now())));
         auditService.record("PRODUCT_STATUS", "PRODUCT", String.valueOf(id),
                 "商品状态切换为 " + sku.getStatus(), true);
-        return toResponse(sku);
+        return toResponse(getOrThrow(id, tenantId));
     }
 
     @Override
@@ -143,14 +138,24 @@ public class ProductAdminServiceImpl implements ProductAdminService {
             update.setStockAlert(request.getStockAlert());
         }
         update.setUpdatedAt(LocalDateTime.now());
-        int updated = productSkuMapper.update(update,
-                new LambdaUpdateWrapper<ProductSku>().eq(ProductSku::getId, id));
-        if (updated != 1) {
-            throw new BusinessException(ResultCode.NOT_FOUND, "商品不存在或已被移除");
-        }
+        requireCurrent(productSkuMapper.update(update, versionGuard(sku)));
         auditService.record("PRODUCT_PROFILE", "PRODUCT", String.valueOf(id),
                 "更新商品扩展资料（分类/单位/产地/详情/库存预警阈值）", true);
-        return toResponse(productSkuMapper.selectById(id));
+        return toResponse(getOrThrow(id, tenantId));
+    }
+
+    private LambdaUpdateWrapper<ProductSku> versionGuard(ProductSku current) {
+        return new LambdaUpdateWrapper<ProductSku>()
+                .eq(ProductSku::getId, current.getId())
+                .eq(ProductSku::getTenantId, current.getTenantId())
+                .eq(ProductSku::getVersion, current.getVersion())
+                .setSql("version = version + 1");
+    }
+
+    private void requireCurrent(int rows) {
+        if (rows != 1) {
+            throw new BusinessException(ResultCode.PRODUCT_VERSION_CONFLICT);
+        }
     }
 
     private ProductSku getOrThrow(Long id, String tenantId) {
@@ -207,8 +212,8 @@ public class ProductAdminServiceImpl implements ProductAdminService {
                 .stock(sku.getStock())
                 .status(sku.getStatus())
                 .tenantId(sku.getTenantId())
-                .description(DESCRIPTION_PREFIX + sku.getSpuName() + DESCRIPTION_SUFFIX)
-                .imageUrl(IMAGE_URL_PREFIX + sku.getSkuCode() + IMAGE_URL_SUFFIX)
+                .version(sku.getVersion())
+                .description(sku.getDetail())
                 .category(sku.getCategory())
                 .unit(sku.getUnit())
                 .origin(sku.getOrigin())

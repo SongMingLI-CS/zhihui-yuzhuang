@@ -30,4 +30,8 @@ public class AuthPrincipal {
 
     /** 显示名称 */
     private String displayName;
+
+    /** Signed snapshot checked against the active account before each protected operation. */
+    private Long securityRevision;
+    private Long expiresAt;
 }

@@ -59,6 +59,11 @@ class SecurityMatrixTest extends WebAuthTestSupport {
             "ANONYMOUS,      POST, /api/v1/products,             401, A1002",
             "FARMER,         POST, /api/v1/products,             403, A1003",
             "GOVERNMENT,     POST, /api/v1/products,             403, A1003",
+            "ANONYMOUS,      PUT,  /api/v1/products/1/profile,     401, A1002",
+            "FARMER,         PUT,  /api/v1/products/1/profile,     403, A1003",
+            "GOVERNMENT,     PUT,  /api/v1/products/1/profile,     403, A1003",
+            "ANONYMOUS,      POST, /api/v1/orders/ORD-X/start-picking, 401, A1002",
+            "FARMER,         POST, /api/v1/orders/ORD-X/start-picking, 403, A1003",
             "ANONYMOUS,      POST, /api/v1/orders/ORD-X/ship,    401, A1002",
             "FARMER,         POST, /api/v1/orders/ORD-X/ship,    403, A1003",
             "ANONYMOUS,      GET,  /api/v1/admin/users,          401, A1002",
@@ -69,9 +74,12 @@ class SecurityMatrixTest extends WebAuthTestSupport {
     })
     void endpointRoleMatrix(String role, String method, String path, int expectedStatus, String expectedCode)
             throws Exception {
-        MockHttpServletRequestBuilder request = "POST".equals(method)
-                ? MockMvcRequestBuilders.post(path)
-                : MockMvcRequestBuilders.get(path);
+        MockHttpServletRequestBuilder request = switch (method) {
+            case "POST" -> MockMvcRequestBuilders.post(path);
+            case "PUT" -> MockMvcRequestBuilders.put(path);
+            case "GET" -> MockMvcRequestBuilders.get(path);
+            default -> throw new IllegalArgumentException(method);
+        };
         if (!"ANONYMOUS".equals(role)) {
             request.header(HeaderNames.AUTHORIZATION, bearer(role, TENANT_A));
         }

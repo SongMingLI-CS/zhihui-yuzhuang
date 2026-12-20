@@ -3,6 +3,8 @@ package com.yuzhuang.gov.controller;
 import com.yuzhuang.audit.service.AuditService;
 import com.yuzhuang.auth.context.AuthContext;
 import com.yuzhuang.common.api.ApiResponse;
+import com.yuzhuang.common.enums.ResultCode;
+import com.yuzhuang.common.exception.BusinessException;
 import com.yuzhuang.gov.dto.GovSummaryResponse;
 import com.yuzhuang.gov.service.GovScopeService;
 import com.yuzhuang.gov.service.GovSummaryService;
@@ -18,7 +20,9 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Map;
 
@@ -70,6 +74,9 @@ public class GovController {
     @GetMapping(value = "/export", produces = "text/csv;charset=UTF-8")
     public ResponseEntity<byte[]> exportCsv(
             @RequestParam(value = "scope", defaultValue = "all") String exportScope) {
+        if (!"all".equals(exportScope)) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "只支持导出当前账号的全部授权范围");
+        }
         GovSummaryResponse summary = govSummaryService.summary(AuthContext.require());
         StringBuilder csv = new StringBuilder();
         // UTF-8 BOM：便于 Excel 正确识别中文
@@ -78,9 +85,11 @@ public class GovController {
         csv.append(escape(summary.getScope().isAll() ? "全域授权" : "指定范围")).append(',')
                 .append(summary.getScope().getTenantCount()).append(',')
                 .append(escape(summary.getScope().getDescription())).append(',')
-                .append(CSV_TS.format(LocalDateTime.now())).append(',')
+                .append(CSV_TS.format(Instant.ofEpochMilli(summary.getSnapshotAt()).atZone(ZoneId.systemDefault()))).append(',')
                 .append(escape(summary.getMetrics().getVersion())).append('\n');
 
+        csv.append("金额口径,").append(escape(summary.getMetrics().getSalesAmount())).append('\n');
+        csv.append("订单口径,").append(escape(summary.getMetrics().getOrderCount())).append('\n');
         csv.append("\n合计指标,数值\n");
         csv.append("累计订单量,").append(summary.getTotals().getTotalOrders()).append('\n');
         csv.append("累计交易额(元),").append(summary.getTotals().getTotalSales()).append('\n');
@@ -99,7 +108,7 @@ public class GovController {
         }
 
         byte[] body = csv.toString().getBytes(StandardCharsets.UTF_8);
-        auditService.record("GOV_EXPORT", "GOV_SUMMARY", summary.getScope().getDescription(),
+        auditService.recordRequired("GOV_EXPORT", "GOV_SUMMARY", "all",
                 "导出 CSV，scope=" + exportScope + "，租户数=" + summary.getScope().getTenantCount()
                         + "，字节数=" + body.length, true);
         String filename = "gov-summary-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss")) + ".csv";
@@ -114,6 +123,10 @@ public class GovController {
     private static String escape(String value) {
         if (value == null) {
             return "";
+        }
+        String plain = value.stripLeading();
+        if (!plain.isEmpty() && "=+-@".indexOf(plain.charAt(0)) >= 0) {
+            value = "'" + value;
         }
         String v = value.replace("\"", "\"\"");
         if (v.contains(",") || v.contains("\"") || v.contains("\n") || v.contains("\r")) {

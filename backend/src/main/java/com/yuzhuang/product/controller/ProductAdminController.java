@@ -47,7 +47,7 @@ public class ProductAdminController {
     public ApiResponse<ProductSkuResponse> createProduct(
             @Valid @RequestBody ProductUpsertRequest request) {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[product-admin] create tenantId={}, skuCode={}", tenantId, request.getSkuCode());
+        log.debug("[product-admin] create");
         return ApiResponse.success(productAdminService.createProduct(request, tenantId));
     }
 
@@ -57,7 +57,7 @@ public class ProductAdminController {
             @PathVariable("id") Long id,
             @Valid @RequestBody ProductUpsertRequest request) {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[product-admin] update id={}, tenantId={}", id, tenantId);
+        log.debug("[product-admin] update");
         return ApiResponse.success(productAdminService.updateProduct(id, request, tenantId));
     }
 
@@ -67,7 +67,7 @@ public class ProductAdminController {
             @PathVariable("id") Long id,
             @Valid @RequestBody ProductStatusRequest request) {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[product-admin] update status id={}, status={}, tenantId={}", id, request.getStatus(), tenantId);
+        log.debug("[product-admin] update status");
         return ApiResponse.success(productAdminService.updateStatus(id, request, tenantId));
     }
 
@@ -77,7 +77,7 @@ public class ProductAdminController {
             @PathVariable("id") Long id,
             @Valid @RequestBody ProductProfileRequest request) {
         String tenantId = AuthContext.require().getTenantId();
-        log.debug("[product-admin] update profile id={}, tenantId={}", id, tenantId);
+        log.debug("[product-admin] update profile");
         return ApiResponse.success(productAdminService.updateProfile(id, request, tenantId));
     }
 }

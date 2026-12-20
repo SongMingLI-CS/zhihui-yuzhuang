@@ -67,14 +67,14 @@ class OrderFulfillmentTest extends WebAuthTestSupport {
 
     @Test
     void ship_readyOrder_returns200AndPersistsShipped() throws Exception {
-        seedOrder(TENANT_A, "ORD-SHP-1", "STOCK_CONFIRMED", "READY", "H5_PRIVATE");
+        seedOrder(TENANT_A, "ORD-SHP-1", "PROCESSING", "READY", "H5_PRIVATE");
 
         mockMvc.perform(post("/api/v1/orders/ORD-SHP-1/ship")
                         .header(HeaderNames.AUTHORIZATION, bearer("VILLAGE", TENANT_A)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("00000"))
                 .andExpect(jsonPath("$.data.orderNo").value("ORD-SHP-1"))
-                .andExpect(jsonPath("$.data.status").value("STOCK_CONFIRMED"))
+                .andExpect(jsonPath("$.data.status").value("PROCESSING"))
                 .andExpect(jsonPath("$.data.fulfillmentStatus").value("SHIPPED"));
 
         Order persisted = orderMapper.selectOne(new LambdaQueryWrapper<Order>()
@@ -82,7 +82,8 @@ class OrderFulfillmentTest extends WebAuthTestSupport {
                 .eq(Order::getOrderNo, "ORD-SHP-1"));
         assertThat(persisted).isNotNull();
         assertThat(persisted.getFulfillmentStatus()).isEqualTo(FulfillmentStatus.SHIPPED);
-        assertThat(persisted.getStatus()).isEqualTo(OrderStatus.STOCK_CONFIRMED);
+        assertThat(persisted.getStatus()).isEqualTo(OrderStatus.PROCESSING);
+        assertThat(persisted.getShippedAt()).isNotNull();
     }
 
     @Test
@@ -125,7 +126,7 @@ class OrderFulfillmentTest extends WebAuthTestSupport {
 
     @Test
     void ship_doubleShip_secondCallReturns409B2003() throws Exception {
-        seedOrder(TENANT_A, "ORD-SHP-4", "STOCK_CONFIRMED", "READY", "H5_PRIVATE");
+        seedOrder(TENANT_A, "ORD-SHP-4", "PROCESSING", "READY", "H5_PRIVATE");
 
         mockMvc.perform(post("/api/v1/orders/ORD-SHP-4/ship")
                         .header(HeaderNames.AUTHORIZATION, bearer("VILLAGE", TENANT_A)))
@@ -138,7 +139,7 @@ class OrderFulfillmentTest extends WebAuthTestSupport {
 
     @Test
     void ship_concurrentDoubleAttempt_exactlyOneWins() throws Exception {
-        seedOrder(TENANT_A, "ORD-CONC-1", "STOCK_CONFIRMED", "READY", "H5_PRIVATE");
+        seedOrder(TENANT_A, "ORD-CONC-1", "PROCESSING", "READY", "H5_PRIVATE");
 
         int workers = 2;
         CountDownLatch start = new CountDownLatch(1);
@@ -276,6 +277,9 @@ class OrderFulfillmentTest extends WebAuthTestSupport {
                 .orderSource(OrderSource.valueOf(source))
                 .totalAmount(new BigDecimal("90.00"))
                 .status(OrderStatus.valueOf(status))
+                .paidAt("PROCESSING".equals(status) ? LocalDateTime.now() : null)
+                .payChannel("PROCESSING".equals(status) ? "SANDBOX" : null)
+                .payTradeNo("PROCESSING".equals(status) ? "fixture-" + orderNo : null)
                 .fulfillmentStatus(FulfillmentStatus.valueOf(fulfillmentStatus))
                 .recipientName("张三")
                 .recipientPhone("13800000000")

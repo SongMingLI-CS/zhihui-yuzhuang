@@ -61,7 +61,10 @@ public class CsrfProtectionFilter extends OncePerRequestFilter {
 
         String cookieToken = sessionCookieService.readCsrfCookie(request);
         String headerToken = request.getHeader(sessionCookieService.getCsrfHeaderName());
-        if (cookieToken == null || headerToken == null || !constantTimeEquals(cookieToken, headerToken)) {
+        if (sessionCookie.isBlank() || cookieToken == null || cookieToken.isBlank()
+                || headerToken == null || headerToken.isBlank()
+                || java.util.Collections.list(request.getHeaders(sessionCookieService.getCsrfHeaderName())).size() != 1
+                || !constantTimeEquals(cookieToken, headerToken)) {
             writeForbidden(response);
             return;
         }

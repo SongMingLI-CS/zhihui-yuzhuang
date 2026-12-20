@@ -42,6 +42,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
+        AuthContext.clear();
+        if (request.getRequestURI().startsWith("/api/v1/")) response.setHeader("Cache-Control", "no-store");
         String token = resolveToken(request);
         if (token != null) {
             try {
@@ -59,14 +61,14 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     }
 
     private String resolveToken(HttpServletRequest request) {
+        if (java.util.Collections.list(request.getHeaders("Authorization")).size() > 1) return null;
         String authorization = request.getHeader("Authorization");
-        if (authorization != null && authorization.startsWith(BEARER_PREFIX)) {
-            String token = authorization.substring(BEARER_PREFIX.length()).trim();
-            if (!token.isEmpty()) {
-                return token;
-            }
-        }
-        return sessionCookieService.readSessionCookie(request);
+        String cookie = sessionCookieService.readSessionCookie(request);
+        if (authorization == null) return cookie;
+        if (!authorization.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) return null;
+        String token = authorization.substring(BEARER_PREFIX.length()).trim();
+        if (token.isEmpty() || (cookie != null && !token.equals(cookie))) return null;
+        return token;
     }
 }
 

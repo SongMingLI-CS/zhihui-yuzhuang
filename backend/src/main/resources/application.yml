@@ -43,11 +43,13 @@ spring:
 
   # Flyway 版本化迁移：
   #   - enabled=true 时容器/本地 PG 启动即按 db/migration 顺序执行（测试 H2 在 application-test.yml 关闭）；
-  #   - baseline-on-migrate 兼容历史无 flyway_schema_history 的存量库（打基线 V1，跳过 V1 重放，直接跑 V2+）。
+  #   - 非空且无历史的库必须先在隔离副本核对结构，禁止自动跳过 V1。
   flyway:
     enabled: true
-    baseline-on-migrate: true
-    baseline-version: 1
+    baseline-on-migrate: false
+    validate-on-migrate: true
+    clean-disabled: true
+    validate-migration-naming: true
     locations: classpath:db/migration
 
 mybatis-plus:

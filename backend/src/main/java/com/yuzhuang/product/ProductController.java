@@ -45,14 +45,14 @@ public class ProductController {
     public ApiResponse<List<ProductSkuResponse>> listProducts(
             @RequestHeader(value = HeaderNames.X_TENANT_ID, defaultValue = TenantContext.DEFAULT_TENANT_ID)
             String tenantId) {
-        log.debug("[product] list products, tenantId={}", tenantId);
+        log.debug("[product] list products,");
         return ApiResponse.success(productQueryService.listAvailableProducts(tenantId));
     }
 
     @Operation(summary = "特产商品详情（不存在返回 A1004 / HTTP 404）")
     @GetMapping("/products/{id}")
     public ApiResponse<ProductSkuResponse> getProduct(@PathVariable("id") Long id) {
-        log.debug("[product] get detail, skuId={}", id);
+        log.debug("[product] get detail,");
         return ApiResponse.success(productQueryService.getProductDetail(id));
     }
 }

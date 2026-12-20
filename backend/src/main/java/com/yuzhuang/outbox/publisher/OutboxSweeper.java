@@ -25,7 +25,7 @@ import java.util.UUID;
  * <ol>
  *   <li>{@code claimById} 条件 UPDATE 原子认领 → 只有恰好一个实例获得租约；</li>
  *   <li>获得租约者 XADD → CAS 流转 PENDING → PUBLISHED 并清空租约（先入流、后确认）；</li>
- *   <li>发布失败 → retry_count+1 并清空租约（可立即续投），达上限置 FAILED；认领后实例崩溃 → 租约到期自动接管。</li>
+ *   <li>发布失败 → retry_count+1 并清空租约（按退避时间续投），达上限置 FAILED；认领后实例崩溃 → 租约到期自动接管。</li>
  * </ol>
  */
 @Slf4j
@@ -49,6 +49,9 @@ public class OutboxSweeper {
                          @Value("${yuzhuang.outbox.instance-id:}") String instanceId) {
         this.redisTemplate = redisTemplate;
         this.outboxEventMapper = outboxEventMapper;
+        if (batchSize <= 0 || maxRetry <= 0 || leaseSeconds <= 0) {
+            throw new IllegalArgumentException("Outbox limits must be positive");
+        }
         this.batchSize = batchSize;
         this.maxRetry = maxRetry;
         this.leaseSeconds = leaseSeconds;
@@ -75,9 +78,9 @@ public class OutboxSweeper {
     public int publishPendingBatch(int batchSize, int maxRetry) {
         List<OutboxEvent> events;
         try {
-            events = outboxEventMapper.selectClaimableBatch(batchSize, maxRetry, LocalDateTime.now());
+            events = outboxEventMapper.selectClaimableBatch(batchSize, maxRetry, outboxEventMapper.databaseNow());
         } catch (Exception e) {
-            log.error("[outbox-sweeper] select claimable batch failed, instance={}", instanceId, e);
+            log.error("[outbox-sweeper] scan failed type={}", e.getClass().getSimpleName());
             return 0;
         }
         if (events.isEmpty()) {
@@ -86,21 +89,30 @@ public class OutboxSweeper {
 
         int published = 0;
         for (OutboxEvent event : events) {
-            LocalDateTime claimedAt = LocalDateTime.now();
-            // 条件 UPDATE 原子认领：并发/多实例下只有一个成功；0 = 租约被其他实例持有
-            int claimed = outboxEventMapper.claimById(event.getId(), claimedAt,
-                    claimedAt.plusSeconds(leaseSeconds), instanceId);
-            if (claimed != 1) {
-                continue;
-            }
+            String owner = instanceId.substring(0, Math.min(24, instanceId.length())) + "-" + UUID.randomUUID();
             try {
-                xadd(event);
-                int updated = outboxEventMapper.markPublished(event.getId());
-                if (updated == 1) {
-                    published++;
+                LocalDateTime now = outboxEventMapper.databaseNow();
+                if (outboxEventMapper.claimById(event.getId(), now, now.plusSeconds(leaseSeconds),
+                        owner, maxRetry) != 1) {
+                    continue;
                 }
-            } catch (Exception e) {
-                handlePublishFailure(event, maxRetry, e);
+                String streamId;
+                try {
+                    streamId = xadd(event);
+                } catch (RuntimeException failure) {
+                    handlePublishFailure(event, maxRetry, owner, failure);
+                    continue;
+                }
+                if (outboxEventMapper.markPublished(event.getId(), owner, outboxEventMapper.databaseNow(), streamId) == 1) {
+                    published++;
+                } else {
+                    log.warn("[outbox-sweeper] stale lease after XADD id={}", event.getId());
+                }
+            } catch (RuntimeException dbFailure) {
+                // A missing DB result after a successful XADD has an unknown outcome.
+                // Keep the lease and let the next scan reconcile it after expiry.
+                log.error("[outbox-sweeper] DB result unknown id={} type={}",
+                        event.getId(), dbFailure.getClass().getSimpleName());
             }
         }
 
@@ -112,35 +124,35 @@ public class OutboxSweeper {
     }
 
     /** 将单条事件 XADD 写入订单事件 Stream（hash 字段：eventId / payload）。 */
-    private void xadd(OutboxEvent event) {
+    private String xadd(OutboxEvent event) {
         String id = String.valueOf(event.getId());
         String payload = event.getPayload() == null ? "" : event.getPayload();
         Map<String, String> fields = Map.of(
                 RedisStreamConstants.FIELD_EVENT_ID, id,
                 RedisStreamConstants.FIELD_PAYLOAD, payload);
         StreamOperations<String, Object, Object> streamOps = redisTemplate.opsForStream();
-        streamOps.add(RedisStreamConstants.STREAM_ORDER_EVENTS, fields);
+        var added = streamOps.add(RedisStreamConstants.STREAM_ORDER_EVENTS, fields);
+        if (added == null || added.getValue() == null || !added.getValue().matches("[0-9]{1,20}-[0-9]{1,20}")) {
+            throw new IllegalStateException("XADD returned no record id");
+        }
+        return added.getValue();
     }
 
-    /**
-     * 发布失败处理：原子累加重试次数并清空租约；达上限置 FAILED 并告警，否则保持
-     * PENDING 等待下一轮续投。此处不回滚/删除消息 —— at-least-once + 幂等消费兜底。
-     */
-    private void handlePublishFailure(OutboxEvent event, int maxRetry, Exception cause) {
-        try {
-            outboxEventMapper.recordPublishFailure(event.getId(), maxRetry);
-            OutboxEvent reloaded = outboxEventMapper.selectById(event.getId());
-            int retryCount = reloaded != null && reloaded.getRetryCount() != null ? reloaded.getRetryCount() : -1;
-            if (reloaded != null && OutboxStatus.FAILED.name().equals(reloaded.getStatus())) {
-                log.error("[outbox-sweeper] ALERT: outbox event FAILED after {} retries, id={}, eventType={}, "
-                        + "aggregateId={}, tenantId={}",
-                        retryCount, event.getId(), event.getEventType(), event.getAggregateId(), event.getTenantId());
-            } else {
-                log.warn("[outbox-sweeper] XADD failed, will retry next sweep, id={}, retryCount={}, cause={}",
-                        event.getId(), retryCount, cause.toString());
-            }
-        } catch (Exception dbEx) {
-            log.error("[outbox-sweeper] record publish failure failed, id={}", event.getId(), dbEx);
+    private void handlePublishFailure(OutboxEvent event, int maxRetry, String owner, RuntimeException cause) {
+        var now = outboxEventMapper.databaseNow();
+        int retry = Math.max(0, Math.min(8, event.getRetryCount()));
+        long delayMillis = (1000L << retry) + java.util.concurrent.ThreadLocalRandom.current().nextInt(500);
+        int updated = outboxEventMapper.recordPublishFailure(event.getId(), maxRetry, owner, now,
+                now.plusNanos(delayMillis * 1_000_000L));
+        if (updated != 1) {
+            log.warn("[outbox-sweeper] stale failure ignored id={}", event.getId());
+            return;
+        }
+        OutboxEvent row = outboxEventMapper.selectById(event.getId());
+        if (row != null && OutboxStatus.FAILED.name().equals(row.getStatus())) {
+            log.error("[outbox-sweeper] retry limit reached id={} retries={}", event.getId(), row.getRetryCount());
+        } else {
+            log.warn("[outbox-sweeper] XADD failed id={} type={}", event.getId(), cause.getClass().getSimpleName());
         }
     }
 }

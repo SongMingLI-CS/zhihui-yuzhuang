@@ -7,6 +7,7 @@ import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -20,30 +21,23 @@ import java.util.List;
 @Mapper
 public interface ProductSkuMapper extends BaseMapper<ProductSku> {
 
-    /**
-     * CAS 乐观锁扣减库存：原子执行
-     * {@code stock = stock - #{quantity}} 且 {@code version = version + 1}，
-     * WHERE 条件携带 {@code stock >= #{quantity}} 防超卖。
-     *
-     * @param skuId    SKU 主键
-     * @param quantity 扣减数量（>0）
-     * @return 影响行数：1 成功扣减；0 库存不足（拒绝）
-     */
-    @Update("UPDATE t_product_sku SET stock = stock - #{quantity}, version = version + 1 " +
-            "WHERE id = #{skuId} AND stock >= #{quantity}")
-    int decreaseStockCas(@Param("skuId") Long skuId, @Param("quantity") Integer quantity);
+    String SCOPE = "(tenant_id = #{tenantId} OR tenant_id = 'global')";
 
-    /**
-     * 库存回补（幂等由调用方状态门（订单 CANCELLED 只能流转一次）保证）：
-     * 原子执行 {@code stock = stock + #{quantity}} 且 {@code version = version + 1}。
-     *
-     * @param skuId    SKU 主键
-     * @param quantity 回补数量（>0）
-     * @return 影响行数
-     */
+    @Select("SELECT * FROM t_product_sku WHERE id = #{skuId} AND status = 'ON_SALE' AND " + SCOPE)
+    ProductSku selectAvailable(@Param("tenantId") String tenantId, @Param("skuId") Long skuId);
+
+    /** Apply the same tenant, listing and price checks at write time. */
+    @Update("UPDATE t_product_sku SET stock = stock - #{quantity}, version = version + 1 " +
+            "WHERE id = #{skuId} AND #{quantity} > 0 AND stock >= #{quantity} " +
+            "AND status = 'ON_SALE' AND price = #{price} AND " + SCOPE)
+    int decreaseStockCas(@Param("tenantId") String tenantId, @Param("skuId") Long skuId,
+                         @Param("quantity") Integer quantity, @Param("price") BigDecimal price);
+
+    /** A delisted product still needs its stock back. The order transition guards replay. */
     @Update("UPDATE t_product_sku SET stock = stock + #{quantity}, version = version + 1 " +
-            "WHERE id = #{skuId}")
-    int restoreStock(@Param("skuId") Long skuId, @Param("quantity") Integer quantity);
+            "WHERE id = #{skuId} AND #{quantity} > 0 AND " + SCOPE)
+    int restoreStock(@Param("tenantId") String tenantId, @Param("skuId") Long skuId,
+                     @Param("quantity") Integer quantity);
 
     /**
      * 按租户查询在售（ON_SALE）商品列表（特产读接口专用）。
@@ -56,9 +50,6 @@ public interface ProductSkuMapper extends BaseMapper<ProductSku> {
      * @param tenantId 租户标识（空值由 Service 层规整为 global）
      * @return 在售 SKU 列表（可能为空，不会返回下架 OFF_SHELF 商品）
      */
-    @Select("SELECT id, tenant_id, sku_code, spu_name, price, stock, version, status, created_at " +
-            "FROM t_product_sku " +
-            "WHERE status = 'ON_SALE' AND (tenant_id = #{tenantId} OR tenant_id = 'global') " +
-            "ORDER BY id ASC")
+    @Select("SELECT * FROM t_product_sku WHERE status = 'ON_SALE' AND " + SCOPE + " ORDER BY id ASC")
     List<ProductSku> selectAvailableList(@Param("tenantId") String tenantId);
 }

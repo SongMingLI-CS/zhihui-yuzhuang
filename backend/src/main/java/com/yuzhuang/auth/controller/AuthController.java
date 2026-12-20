@@ -46,7 +46,7 @@ public class AuthController {
     @PostMapping("/auth/login")
     public ApiResponse<AuthLoginResponse> login(@Valid @RequestBody AuthLoginRequest request,
                                                 HttpServletResponse response) {
-        log.debug("[auth] login username={}", request.getUsername());
+        log.debug("[auth] login");
         AuthLoginResponse result = authService.login(request);
         sessionCookieService.issueSessionCookie(response, result.getToken(), result.getExpiresIn());
         sessionCookieService.issueCsrfCookie(response);
@@ -77,8 +77,9 @@ public class AuthController {
     @Operation(summary = "修改密码（首次登录强制改密）")
     @PostMapping("/auth/password/change")
     public ApiResponse<Map<String, Object>> changePassword(
-            @Valid @RequestBody ChangePasswordRequest request) {
+            @Valid @RequestBody ChangePasswordRequest request, HttpServletResponse response) {
         authService.changePassword(AuthContext.require(), request);
+        sessionCookieService.clearSessionCookie(response);
         return ApiResponse.success(Map.of("changed", true));
     }
 }

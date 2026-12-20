@@ -73,6 +73,7 @@ public class JwtService {
         payload.put("tenantId", principal.getTenantId());
         payload.put("role", principal.getRole());
         payload.put("displayName", principal.getDisplayName());
+        payload.put("securityRevision", principal.getSecurityRevision());
         payload.put("iat", now);
         payload.put("exp", now + expireSeconds);
 
@@ -87,7 +88,7 @@ public class JwtService {
         if (token == null || token.isBlank()) {
             throw new IllegalArgumentException("令牌为空");
         }
-        String[] parts = token.split("\\.");
+        String[] parts = token.split("\\.", -1);
         if (parts.length != 3) {
             throw new IllegalArgumentException("令牌格式非法");
         }
@@ -98,18 +99,27 @@ public class JwtService {
             throw new IllegalArgumentException("令牌签名无效");
         }
 
+        Map<String, Object> header = readJson(Base64.getUrlDecoder().decode(parts[0]));
         Map<String, Object> payload = readJson(Base64.getUrlDecoder().decode(parts[1]));
-        long exp = ((Number) payload.get("exp")).longValue();
-        if (exp < Instant.now().getEpochSecond()) {
+        if (header == null || payload == null || !"HS256".equals(header.get("alg"))
+                || !(payload.get("sub") instanceof String username) || username.isBlank()
+                || !(payload.get("tenantId") instanceof String tenant) || tenant.isBlank()
+                || !(payload.get("role") instanceof String role) || role.isBlank()) {
+            throw new IllegalArgumentException("会话字段不完整");
+        }
+        long exp = integerClaim(payload, "exp");
+        if (exp <= Instant.now().getEpochSecond()) {
             throw new IllegalArgumentException("令牌已过期");
         }
 
         return AuthPrincipal.builder()
-                .userId(((Number) payload.get("userId")).longValue())
-                .username((String) payload.get("sub"))
-                .tenantId((String) payload.get("tenantId"))
-                .role((String) payload.get("role"))
-                .displayName((String) payload.get("displayName"))
+                .userId(integerClaim(payload, "userId"))
+                .securityRevision(integerClaim(payload, "securityRevision"))
+                .expiresAt(exp)
+                .username(username)
+                .tenantId(tenant)
+                .role(role)
+                .displayName(payload.get("displayName") instanceof String label ? label : username)
                 .build();
     }
 
@@ -142,5 +152,13 @@ public class JwtService {
         } catch (Exception e) {
             throw new IllegalArgumentException("令牌载荷解析失败", e);
         }
+    }
+
+    private static long integerClaim(Map<String, Object> payload, String name) {
+        Object value = payload.get(name);
+        if (!(value instanceof Integer || value instanceof Long) || ((Number) value).longValue() < 0) {
+            throw new IllegalArgumentException("无效会话字段");
+        }
+        return ((Number) value).longValue();
     }
 }

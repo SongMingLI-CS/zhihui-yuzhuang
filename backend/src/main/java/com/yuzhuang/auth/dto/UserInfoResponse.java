@@ -30,4 +30,6 @@ public class UserInfoResponse {
 
     /** 角色名（FARMER / COOPERATIVE / VILLAGE） */
     private String role;
+
+    private boolean mustChangePassword;
 }

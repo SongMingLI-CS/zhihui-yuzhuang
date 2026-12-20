@@ -48,7 +48,7 @@ public class DashboardSummaryResponse {
     /** 待支付锁定订单量（STOCK_CONFIRMED 且未支付，超时将自动关单回补） */
     private long pendingPayOrders;
 
-    /** 待出库订单量（履约 READY） */
+    /** 待出库订单量（处理中、具备完整记账字段且履约 READY） */
     private long readyShipOrders;
 
     /** 近 7 日趋势（含今日，升序） */

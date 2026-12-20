@@ -38,6 +38,8 @@ public class ProductSkuResponse {
     /** 实时可售库存 */
     private Integer stock;
 
+    private Integer version;
+
     /** 商品状态（在售为 ON_SALE / 下架为 OFF_SHELF） */
     private String status;
 

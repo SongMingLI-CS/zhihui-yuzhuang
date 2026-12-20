@@ -13,7 +13,7 @@ import org.springframework.web.bind.annotation.RestController;
  *
  * <p>目的（阶段 B）：让<b>所有</b> {@code /api/v1/**} 路径都能解析到 {@code HandlerMethod}，
  * 从而由 {@link com.yuzhuang.web.security.AuthGuardInterceptor} 统一执行
- * “未显式声明即要求认证”的 deny-by-default 策略；随后本控制器返回 404 + A1004。
+ * 默认拒绝策略。无身份返回 401，有身份但未登记的路由返回 403。命中已登记通配规则的空路径仍由此处返回 404。
  *
  * <p>更具体的控制器映射优先级高于本兜底，不会被遮蔽。
  */

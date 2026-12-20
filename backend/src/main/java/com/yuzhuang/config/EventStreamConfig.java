@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Configuration
 public class EventStreamConfig {
 
-    /** 可并发维持的 SSE 连接数上限（按需要可用环境变量覆盖）。 */
+    /** 轮询任务并行度为四，连接数需要在网关另行限制。 */
     @Bean(destroyMethod = "shutdownNow")
     public ScheduledExecutorService eventStreamScheduler() {
         AtomicInteger seq = new AtomicInteger(1);
