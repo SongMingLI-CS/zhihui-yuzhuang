@@ -5,9 +5,8 @@
 #   postgres:5432  redis:6379  backend:8080  ai-service:8000
 # 宿主机映射：Postgres 5433（容器内 5432）/ Redis 6379 / Nginx 80。
 #
-# backend 的表结构由 Flyway 迁移管理（classpath:db/migration/V1__init.sql 基线 + V2 演进），
-# 种子数据（db/seed-data.sql）通过环境变量 SPRING_SQL_INIT_* 在【容器启动时】幂等触发（ON CONFLICT），
-# 不影响本地 H2 测试上下文。
+# Java 核心 schema 由 Flyway 唯一管理。先等待核心 V8 完成，再打开 AI 数据库。
+# 样例数据只在授权的空白演示库手工导入，进程启动不重放 V1 或种子。
 
 services:
   postgres:
@@ -82,10 +81,8 @@ services:
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-rural_password}
       SPRING_DATA_REDIS_HOST: redis
       SPRING_DATA_REDIS_PORT: "6379"
-      # 容器启动自举：Flyway 负责 schema（V1 基线幂等脚本亦在此作为兜底重放），种子数据幂等注入（仅本服务注入，不影响本地 H2 测试）
-      SPRING_SQL_INIT_MODE: always
-      SPRING_SQL_INIT_SCHEMA_LOCATIONS: classpath:db/migration/V1__init.sql
-      SPRING_SQL_INIT_DATA_LOCATIONS: classpath:db/seed-data.sql
+      # 禁止与 Flyway 竞争初始化。
+      SPRING_SQL_INIT_MODE: never
       # ---- 演示环境显式开关（生产禁止；见 ProductionSafetyValidator）----
       APP_ENV: ${APP_ENV:-demo}
       DEMO_MODE: "true"
@@ -126,6 +123,8 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
     depends_on:
       postgres:
+        condition: service_healthy
+      backend:
         condition: service_healthy
     networks:
       - rural-network

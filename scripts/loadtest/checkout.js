@@ -1,69 +1,43 @@
-// ============================================================
-// 智汇于庄 · k6 压测脚本：下单幂等 / 防超卖 / 限流恢复
-//
-// 前置：全栈已启动（docker compose -f deploy/docker-compose.yml up -d --build）
-//      且已灌入商品数据（make seed 或商品读接口可见 SKU）。
-//
-// 用法：
-//   k6 run -e BASE_URL=http://localhost -e SKU_ID=1001 -e STOCK=50 scripts/loadtest/checkout.js
-//
-// 场景与判定（不编造指标，阈值按实测调整）：
-//   1) idempotency：同一幂等键并发 20 次 → 必须只产生 1 个订单号（其余为幂等回放）
-//   2) oversell   ：库存 STOCK 件，并发 N 单 → 成功数必须 == STOCK（无超卖）
-//   3) ratelimit  ：登录端点高频请求 → 应出现 429（网关限流生效）
-//
-// 说明：脚本只做「可重复执行 + 明确判定」，输出真实数字；
-//      吞吐量等指标请以本机实际 k6 summary 为准，不要照抄文档示例。
-// ============================================================
+// Only for disposable, isolated fixtures. Every successful new order consumes one unit.
 import http from 'k6/http';
-import { check, sleep } from 'k6';
+import { check } from 'k6';
 import { Counter, Trend } from 'k6/metrics';
+import { assess, checkFixture, classify } from './contract.mjs';
 
 const BASE_URL = __ENV.BASE_URL || 'http://localhost';
 const SKU_ID = Number(__ENV.SKU_ID || 1001);
-const STOCK = Number(__ENV.STOCK || 50);
+const STOCK = Number(__ENV.STOCK);
 const TENANT_ID = __ENV.TENANT_ID || 'tenant_yuzhuang_001';
 
-const checkoutOk = new Counter('checkout_ok');
-const checkoutSoldOut = new Counter('checkout_soldout');
-const checkoutOther = new Counter('checkout_other');
-const checkoutLatency = new Trend('checkout_latency_ms');
+const PRICE = Number(__ENV.UNIT_PRICE);
+const RUN_ID = __ENV.RUN_ID;
+if (!Number.isSafeInteger(STOCK) || STOCK < 2 || !Number.isSafeInteger(SKU_ID) || SKU_ID < 1 ||
+    !Number.isFinite(PRICE) || PRICE < 0.01 || !RUN_ID || !/^[A-Za-z0-9_-]{1,50}$/.test(RUN_ID)) {
+  throw new Error('Provide fixture STOCK >= 2, SKU_ID, UNIT_PRICE and a fresh RUN_ID');
+}
+const latency = new Trend('checkout_latency_ms', true);
+const created = new Counter('checkout_created');
+const replayed = new Counter('checkout_replayed');
+const soldOut = new Counter('checkout_soldout');
+const invalid = new Counter('checkout_invalid');
+const attempts = new Counter('checkout_attempts');
+const fixture = new Counter('fixture_created');
+const empty = new Counter('fixture_empty');
 
 export const options = {
   scenarios: {
-    // 场景 1：同键并发（幂等）
-    idempotency: {
-      executor: 'per-vu-iterations',
-      vus: 20,
-      iterations: 1,
-      exec: 'idempotentCheckout',
-      tags: { scenario: 'idempotency' },
-      startTime: '0s',
-    },
-    // 场景 2：不同键并发抢同一 SKU（防超卖）
-    oversell: {
-      executor: 'shared-iterations',
-      vus: 30,
-      iterations: STOCK * 3,
-      exec: 'racingCheckout',
-      tags: { scenario: 'oversell' },
-      startTime: '5s',
-    },
-    // 场景 3：登录限流
-    ratelimit: {
-      executor: 'constant-arrival-rate',
-      rate: 40,
-      timeUnit: '1s',
-      duration: '5s',
-      preAllocatedVUs: 20,
-      exec: 'loginBurst',
-      tags: { scenario: 'ratelimit' },
-      startTime: '15s',
-    },
+    idempotency: { executor: 'per-vu-iterations', vus: 20, iterations: 1, exec: 'idempotentCheckout' },
+    oversell: { executor: 'shared-iterations', vus: 30, iterations: STOCK * 3, exec: 'racingCheckout' },
   },
   thresholds: {
-    // 防超卖是硬约束：成功下单数不得超过库存（脚本结束时用 handleSummary 断言）
-    'checkout_soldout': ['count>0'],
+    fixture_created: ['count==1'],
+    fixture_empty: ['count==1'],
+    checkout_replayed: ['count==20'],
+    checkout_created: ['count==' + (STOCK - 1)],
+    checkout_soldout: ['count==' + (2 * STOCK + 1)],
+    checkout_invalid: ['count==0'],
+    checkout_attempts: ['count==' + (STOCK * 3)],
+    checks: ['rate==1'],
   },
 };
 
@@ -71,7 +45,7 @@ function checkoutPayload() {
   return JSON.stringify({
     orderSource: 'H5_PRIVATE',
     remark: 'k6 loadtest',
-    items: [{ skuId: SKU_ID, quantity: 1, expectedUnitPrice: 0.01 }],
+    items: [{ skuId: SKU_ID, quantity: 1, expectedUnitPrice: PRICE }],
     receiverAddress: {
       recipientName: '压测用户',
       phone: '13800000000',
@@ -80,74 +54,69 @@ function checkoutPayload() {
   });
 }
 
-function doCheckout(idempotencyKey) {
-  const res = http.post(`${BASE_URL}/api/v1/orders/checkout`, checkoutPayload(), {
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Tenant-Id': TENANT_ID,
-      'X-Idempotency-Key': idempotencyKey,
-    },
-    tags: { endpoint: 'checkout' },
-  });
-  checkoutLatency.add(res.timings.duration);
-  let code = '';
-  try {
-    code = res.json('code');
-  } catch (e) {
-    code = '';
-  }
-  if (res.status === 200 && code === '00000') {
-    checkoutOk.add(1);
-  } else if (res.status === 409 && code === 'B2001') {
-    checkoutSoldOut.add(1);
-  } else {
-    checkoutOther.add(1);
-  }
-  return { status: res.status, code };
+function responseBody(response) {
+  try { return response.json(); } catch (_) { return null; }
 }
 
-export function idempotentCheckout() {
-  const key = `k6-idem-${__ENV.RUN_ID || 'run1'}`;
-  const first = doCheckout(key);
-  const second = doCheckout(key);
-  check(second, {
-    '同键第二次请求不应报库存不足': (r) => !(r.status === 409 && r.code === 'B2001'),
+function matchesStock(stock) {
+  const response = http.get(BASE_URL + '/api/v1/products/' + SKU_ID, {
+    headers: { 'X-Tenant-Id': TENANT_ID }, tags: { endpoint: 'fixture' },
   });
-  check(first, { '首次下单返回 200 或 409 均可': (r) => r.status === 200 || r.status === 409 });
+  return response.status === 200 && checkFixture(responseBody(response), SKU_ID, PRICE, stock);
+}
+
+function checkout(key, originalOrder) {
+  const response = http.post(BASE_URL + '/api/v1/orders/checkout', checkoutPayload(), {
+    headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT_ID, 'X-Idempotency-Key': key },
+    tags: { endpoint: 'checkout' },
+  });
+  latency.add(response.timings.duration);
+  const body = responseBody(response);
+  return {
+    kind: classify(response.status, body, PRICE, originalOrder),
+    orderNo: body && body.data && body.data.orderNo,
+  };
+}
+
+export function setup() {
+  if (!matchesStock(STOCK)) throw new Error('Fixture inventory, tenant or price does not match');
+  const key = 'k6-idem-' + RUN_ID;
+  const first = checkout(key);
+  if (first.kind !== 'created' || !matchesStock(STOCK - 1)) throw new Error('Fresh order not confirmed');
+  fixture.add(1);
+  return { key, orderNo: first.orderNo };
+}
+
+export function idempotentCheckout(data) {
+  const result = checkout(data.key, data.orderNo);
+  const valid = check(result, { '已提交订单重放必须命中原单': r => r.kind === 'replay' });
+  replayed.add(valid ? 1 : 0);
+  invalid.add(valid ? 0 : 1);
 }
 
 export function racingCheckout() {
-  doCheckout(`k6-race-${__VU}-${__ITER}-${Date.now()}`);
+  const result = checkout('k6-race-' + RUN_ID + '-' + __VU + '-' + __ITER);
+  const valid = check(result, { '独立购买须创建新单或明确售罄': r => ['created','soldOut'].includes(r.kind) });
+  attempts.add(1);
+  created.add(result.kind === 'created' ? 1 : 0);
+  soldOut.add(result.kind === 'soldOut' ? 1 : 0);
+  invalid.add(valid ? 0 : 1);
 }
 
-export function loginBurst() {
-  const res = http.post(
-    `${BASE_URL}/api/v1/auth/login`,
-    JSON.stringify({ username: 'nonexistent-user', password: 'wrong-password' }),
-    { headers: { 'Content-Type': 'application/json' }, tags: { endpoint: 'login' } },
-  );
-  check(res, { '登录应被拒绝或限流': (r) => [400, 401, 403, 429].includes(r.status) });
-  sleep(0.05);
+export function teardown() {
+  const verified = matchesStock(0);
+  empty.add(verified ? 1 : 0);
+  if (!verified) throw new Error('Final stock did not reconcile');
 }
 
 export function handleSummary(data) {
-  const ok = data.metrics.checkout_ok ? data.metrics.checkout_ok.values.count : 0;
-  const soldOut = data.metrics.checkout_soldout ? data.metrics.checkout_soldout.values.count : 0;
-  const other = data.metrics.checkout_other ? data.metrics.checkout_other.values.count : 0;
-  const p95 = data.metrics.checkout_latency ? data.metrics.checkout_latency.values['p(95)'] : 0;
-
-  const oversellViolated = ok > STOCK;
-  const summary = {
-    '下单成功数': ok,
-    '库存不足拒绝数': soldOut,
-    '其他结果数': other,
-    '下单 P95(ms)': Math.round(p95 || 0),
-    '库存上限': STOCK,
-    '防超卖结论': oversellViolated ? '❌ 超卖（成功数 > 库存）' : '✅ 未超卖',
-  };
-  // eslint-disable-next-line no-console
-  console.log(JSON.stringify(summary, null, 2));
-  return {
-    stdout: `\n[loadtest] 防超卖：${summary['防超卖结论']}（成功=${ok}，库存=${STOCK}）\n`,
-  };
+  const count = name => data.metrics[name] ? data.metrics[name].values.count : null;
+  const trend = data.metrics.checkout_latency_ms;
+  const report = assess({
+    created: count('checkout_created'), soldOut: count('checkout_soldout'),
+    replayed: count('checkout_replayed'), invalid: count('checkout_invalid'),
+    fixture: count('fixture_created'), empty: count('fixture_empty'),
+    attempts: count('checkout_attempts'), p95: trend ? trend.values['p(95)'] : null,
+  }, STOCK);
+  return { stdout: JSON.stringify(report, null, 2) + '\n' };
 }

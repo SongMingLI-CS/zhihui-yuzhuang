@@ -139,6 +139,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      backend:
+        condition: service_healthy
     networks:
       - rural-network
 

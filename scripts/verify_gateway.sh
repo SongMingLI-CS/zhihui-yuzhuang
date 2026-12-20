@@ -9,16 +9,29 @@
 #   3) GET  /ai/v1/healthz              ai-service 真实 Postgres ping
 #                                      （FastAPI）     期望 200 + code=00000
 #   4) POST /api/v1/orders/checkout     下单闭环（CAS 防超卖 + 幂等）
-#                                      期望 200 code=00000（或 409 B2001/B2002）
+#   仅新建且金额与库存确认状态匹配时通过，409 为失败。
 #   5) POST /ai/v1/marketing/generate   多 Agent 营销生成
-#                                      期望 200 code=00000
+#   必须携带隔离测试环境运营身份，且草稿落库待审核。
 #
-# 任一探针失败即 [FAIL] 并打印完整响应，最终以非零码退出。
+# 不打印请求或响应体。缺少测试身份时不发起写请求。
 # 用法：bash scripts/verify_gateway.sh
 #   环境变量：GATEWAY_HOST(默认 localhost) / GATEWAY_PORT(默认 80)
 # ============================================================
 set -u
+set -o pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 2
+PYTHON="${PYTHON:-python3}"
+if ! command -v "$PYTHON" >/dev/null 2>&1 || [ ! -r "$SCRIPT_DIR/verify_response.py" ]; then
+    echo "验收需要 Python 3 和 scripts/verify_response.py" >&2
+    exit 2
+fi
+umask 077
+if [ -z "${MARKETING_HEADERS_FILE:-}" ] || [ ! -r "$MARKETING_HEADERS_FILE" ]; then
+    echo "缺少测试环境专用的 MARKETING_HEADERS_FILE，无法验证营销授权和草稿落库。" >&2
+    exit 2
+fi
 
+TENANT_ID="${TENANT_ID:-tenant_yuzhuang_001}"
 GATEWAY_HOST="${GATEWAY_HOST:-localhost}"
 GATEWAY_PORT="${GATEWAY_PORT:-80}"
 BASE_URL="${BASE_URL:-http://${GATEWAY_HOST}:${GATEWAY_PORT}}"
@@ -42,22 +55,33 @@ PASS_COUNT=0
 FAIL_COUNT=0
 
 # curl 输出：响应体写入 $BODY_FILE，HTTP 状态码打印到 stdout
-BODY_FILE="$(mktemp -t yuzhuang_verify.XXXXXX)"
-trap 'rm -f "$BODY_FILE"' EXIT
+BODY_FILE="$(mktemp -t yuzhuang_verify.XXXXXX)" || exit 2
+RECEIPT_FILE="$(mktemp -t yz_receipt.XXXXXX)" || { rm -f "$BODY_FILE"; exit 2; }
+trap 'rm -f "$BODY_FILE" "$RECEIPT_FILE"' EXIT
 
 perform() {
     local method="$1" url="$2"
     shift 2
-    curl -sS -o "$BODY_FILE" -w '%{http_code}' \
+    : > "$BODY_FILE" || return 1
+    local status
+    status="$(curl -q -s -o "$BODY_FILE" -w '%{http_code}' \
         --connect-timeout "${CONNECT_TIMEOUT}" \
         --max-time "${REQUEST_TIMEOUT}" \
-        "$@" -X "$method" "$url"
+        "$@" -X "$method" "$url")" || { : > "$BODY_FILE"; return 1; }
+    printf '%s' "$status"
 }
 
-# 从统一响应体提取业务码 "code":"xxxxx"（兼容 Jackson 紧凑 / pydantic 带空格）
-get_code() {
-    tr -d '\r\n' <"$BODY_FILE" | sed -E 's/.*"code"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/'
+verify_lookup() {
+    cat "$BODY_FILE" > "$RECEIPT_FILE" || return 1
+    local status
+    status="$("$PYTHON" -B "$SCRIPT_DIR/verify_response.py" lookup-request < "$RECEIPT_FILE" |
+        perform POST "${BASE_URL}/api/v1/orders/guest/lookup" \
+            -H "Content-Type: application/json" -H "X-Tenant-Id: ${TENANT_ID}" --data-binary @-)" || return 1
+    [ "$status" = "200" ] && "$PYTHON" -B "$SCRIPT_DIR/verify_response.py" lookup "$RECEIPT_FILE" < "$BODY_FILE"
 }
+
+check_body() { TENANT_ID="$TENANT_ID" "$PYTHON" -B "$SCRIPT_DIR/verify_response.py" "$1" <"$BODY_FILE"; }
+get_code() { check_body code || printf '%s' INVALID; }
 
 # 等待直到谓词函数（环境变量 PREDICATE_OK=1 由调用方设置）满足；返回 0 成功
 wait_until() {
@@ -82,7 +106,7 @@ wait_until() {
 pass() { PASS_COUNT=$((PASS_COUNT + 1)); printf '%s[PASS]%s %s\n' "${GREEN}" "${NC}" "$1"; }
 fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); printf '%s[FAIL]%s %s\n' "${RED}" "${NC}" "$1"; }
 
-echo "${BOLD}==> 智汇于庄 · 网关端到端验证 @ ${BASE_URL}${NC}"
+echo "智汇于庄 · 网关端到端验证"
 
 # ============================================================
 # 1) 网关原生存活
@@ -101,7 +125,6 @@ if [ "${http}" = "200" ]; then
     pass "GET /healthz -> HTTP 200"
 else
     fail "GET /healthz -> HTTP ${http:-timeout/refused}（期望 200）"
-    echo "--- response body ---"; cat "$BODY_FILE"; echo
 fi
 
 # ============================================================
@@ -114,7 +137,6 @@ if wait_until "backend" "${BACKEND_WAIT}" "${BASE_URL}/api/v1/healthz"; then
 else
     local_http="$(perform GET "${BASE_URL}/api/v1/healthz")"
     fail "GET /api/v1/healthz -> HTTP ${local_http:-timeout/refused}, code=$(get_code)（期望 200/00000）"
-    echo "--- response body ---"; cat "$BODY_FILE"; echo
 fi
 
 # ============================================================
@@ -127,59 +149,60 @@ if wait_until "ai-service" "${AI_WAIT}" "${BASE_URL}/ai/v1/healthz"; then
 else
     local_http="$(perform GET "${BASE_URL}/ai/v1/healthz")"
     fail "GET /ai/v1/healthz -> HTTP ${local_http:-timeout/refused}, code=$(get_code)（期望 200/00000）"
-    echo "--- response body ---"; cat "$BODY_FILE"; echo
 fi
 
 # ============================================================
 # 4) 下单闭环（CAS 防超卖 + 幂等，经网关 POST /api/v1/orders/checkout）
-#    种子规范 SKU id=1001（SKU1001 于庄石磨香油, ¥68.00, 库存 800）
-#    → 正常应 200 code=00000（或 409 B2001/B2002 库存不足/幂等冲突）
+#    隔离商品夹具 SKU1001 价格 68.00，库存须大于零。
+#    期望 200 且为新建的库存已确认订单。
 # ============================================================
 echo
 echo "${BOLD}[4/5] POST /api/v1/orders/checkout${NC}"
+if [ "$FAIL_COUNT" -ne 0 ]; then
+    printf '%s\n' "前置检查失败，停止创建测试订单和后续请求。" >&2
+    exit 1
+fi
+http="$(perform GET "${BASE_URL}/api/v1/products" -H "X-Tenant-Id: ${TENANT_ID}")"
+if [ "$http" != 200 ] || ! check_body products; then
+    printf '%s\n' "未确认隔离商品清单、店铺及报价，停止写入。" >&2
+    exit 1
+fi
 IDEM_KEY="verify_gateway_$(date +%Y%m%d%H%M%S)_$$"
 checkout_body='{"orderSource":"H5_PRIVATE","remark":"网关端到端验证","items":[{"skuId":1001,"quantity":1,"expectedUnitPrice":68.00}],"receiverAddress":{"recipientName":"网关验证","phone":"13800138000","detailedAddress":"河南省周口市鹿邑县试量镇于庄村"}}'
 http="$(perform POST "${BASE_URL}/api/v1/orders/checkout" \
     -H "Content-Type: application/json" \
-    -H "X-Tenant-Id: tenant_yuzhuang_001" \
+    -H "X-Tenant-Id: ${TENANT_ID}" \
     -H "X-Idempotency-Key: ${IDEM_KEY}" \
     --data "${checkout_body}")"
 code="$(get_code)"
-case "${http}:${code}" in
-    200:00000)
-        pass "POST /orders/checkout -> HTTP 200 code=00000"
-        if grep -q '"orderNo"' "$BODY_FILE"; then
-            order_no="$(tr -d '\r\n' <"$BODY_FILE" | sed -E 's/.*"orderNo"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
-            printf '    orderNo=%s\n' "${order_no}"
-        fi
-        ;;
-    409:B2001 | 409:B2002)
-        pass "POST /orders/checkout -> HTTP 409 code=${code}（库存不足/幂等冲突，符合契约）"
-        ;;
-    *)
-        fail "POST /orders/checkout -> HTTP ${http:-timeout/refused}, code=${code}（期望 200/00000）"
-        echo "--- request ---"; echo "${checkout_body}"
-        echo "--- response body ---"; cat "$BODY_FILE"; echo
-        ;;
-esac
+if [ "$http" = 200 ] && check_body checkout && verify_lookup; then
+    pass "POST /orders/checkout 新建库存确认订单，凭原凭证查回同一笔订单，金额匹配"
+    :
+else
+    fail "POST /orders/checkout 新单或凭证查回校验未通过，下单 HTTP ${http:-timeout}，业务码 ${code}"
+    :
+fi
 
 # ============================================================
 # 5) AI 多 Agent 营销生成（经网关 POST /ai/v1/marketing/generate）
 # ============================================================
 echo
 echo "${BOLD}[5/5] POST /ai/v1/marketing/generate${NC}"
+if [ "$FAIL_COUNT" -ne 0 ]; then
+    printf '%s\n' "测试订单未通过，跳过可能计费的营销请求。" >&2
+    exit 1
+fi
 marketing_body='{"product_name":"于庄传统石磨小磨香油","selling_points":["古法初榨","无任何添加剂","芝麻原香浓郁"],"target_audience":"注重食品健康的家庭主妇","channel_preferences":["MOMENTS","RED_BOOK"]}'
 http="$(perform POST "${BASE_URL}/ai/v1/marketing/generate" \
     -H "Content-Type: application/json" \
-    -H "X-Tenant-Id: tenant_yuzhuang_001" \
+    -H "@${MARKETING_HEADERS_FILE}" \
+    -H "X-Idempotency-Key: mkt_${IDEM_KEY}" \
     --data "${marketing_body}")"
 code="$(get_code)"
-if [ "${http}" = "200" ] && [ "${code}" = "00000" ]; then
-    pass "POST /marketing/generate -> HTTP 200 code=00000"
+if [ "$http" = 200 ] && check_body marketing; then
+    pass "POST /marketing/generate 已创建待审核任务"
 else
-    fail "POST /marketing/generate -> HTTP ${http:-timeout/refused}, code=${code}（期望 200/00000）"
-    echo "--- request ---"; echo "${marketing_body}"
-    echo "--- response body ---"; cat "$BODY_FILE"; echo
+    fail "营销任务未完成，HTTP ${http:-timeout}，业务码 ${code}"
 fi
 
 # ============================================================
