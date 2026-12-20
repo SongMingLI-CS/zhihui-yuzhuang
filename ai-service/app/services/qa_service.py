@@ -163,6 +163,9 @@ class AgriQAService:
         cfg = settings or get_settings()
         self.settings = cfg
         self.retriever = retriever if retriever is not None else KnowledgeRetriever()
+        # The default API and evaluation paths always require database verification.
+        # Explicit offline fixtures can supply an in-memory retriever without a database.
+        self._database_retrieval = retriever is None or isinstance(retriever, KnowledgeRetriever)
         self.llm = llm if llm is not None else build_deepseek_chat()
         self.top_k = max(1, int(top_k))
         self.min_score = float(min_score)
@@ -174,6 +177,19 @@ class AgriQAService:
             self.min_score,
             bool(getattr(self.llm, "available", False)),
         )
+
+    async def _still_current(self, hits: list[dict], tenant_id: str, trace: RetrievalTrace) -> bool:
+        if not self._database_retrieval:
+            return True
+        # A SQL failure must propagate to the normal error envelope, never to the
+        # model fallback. Discard the full answer if even one source was invalidated.
+        invalid = await self.retriever.invalidated_count(hits, tenant_id)
+        if type(invalid) is not int or not 0 <= invalid <= len(hits):
+            raise RuntimeError("invalid evidence check")
+        if invalid:
+            trace.blocked_invalid += invalid
+            logger.warning("qa_evidence_invalidated count=%d", invalid)
+        return invalid == 0
 
     async def answer_question(
         self, request: AgriQARequest, tenant_id: str = "global", *, trace: RetrievalTrace | None = None
@@ -209,7 +225,8 @@ class AgriQAService:
         if trace.blocked_scope or trace.blocked_invalid:
             logger.warning("qa_candidates_blocked scope=%d invalid=%d",
                            trace.blocked_scope, trace.blocked_invalid)
-        if not hits or not _usable_evidence(hits, request.category=="POLICY" or bool(_POLICY.search(question))):
+        if (not hits or not _usable_evidence(hits, request.category=="POLICY" or bool(_POLICY.search(question)))
+                or not await self._still_current(hits, tenant_id, trace)):
             logger.info("问答缺少有效资料，已拒答")
             return AgriQAResponse(mode="refused", answer=FALLBACK_ANSWER, citations=[], disclaimer=None)
 
@@ -242,6 +259,11 @@ class AgriQAService:
         except Exception as exc:
             logger.warning("生成服务失败，返回资料摘录 type=%s", type(exc).__name__)
             answer_text = ""
+
+        # The model await opens a withdrawal window even on timeout or an
+        # unusable answer. The no-model path has no await after its first check.
+        if not await self._still_current(hits, tenant_id, trace):
+            return AgriQAResponse(mode="refused", answer=FALLBACK_ANSWER, citations=[], disclaimer=None)
 
         # Syntax alone cannot confirm a claim. Only complete, directly quoted sentences pass.
         if not _grounded(answer_text, citations):

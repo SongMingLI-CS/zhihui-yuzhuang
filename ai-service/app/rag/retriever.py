@@ -67,6 +67,36 @@ class KnowledgeRetriever:
         """检索器底层 Embedder 是否处于 Mock 模式（供测试 / 运维判断）。"""
         return bool(getattr(self.embedder, "is_mock", False))
 
+    async def invalidated_count(self, hits: list[dict], tenant_id: str) -> int:
+        """Recheck the entire prompt in one fresh statement, without embedding or reranking."""
+        ids = [hit.get("id") for hit in hits]
+        if (not ids or any(type(i) is not int or not 0 < i < 2**63 for i in ids)
+                or len(set(ids)) != len(ids)):
+            return len(hits)
+        sql = f"""
+            SELECT c.id, c.tenant_id, c.doc_title, c.category, c.page_number, c.chunk_text,
+                   c.metadata->>'version' AS version,
+                   c.metadata->>'contentSha256' AS content_sha256,
+                   c.metadata->>'validFrom' AS valid_from,
+                   c.metadata->>'validUntil' AS valid_until
+            FROM {KNOWLEDGE_CHUNK_TABLE} AS c
+            WHERE c.id = ANY(%(ids)s::bigint[]) AND {VISIBLE_CHUNK}
+        """
+        async with connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(sql, {"ids": ids, "tenant_id": tenant_id})
+                current = {row["id"]: row for row in await cur.fetchall()}
+        # A matching document digest alone cannot attest to a chunk or its page.
+        fields = ("tenant_id", "doc_title", "category", "page_number", "chunk_text",
+                  "content_sha256", "valid_from", "valid_until")
+        invalid = 0
+        for hit in hits:
+            row = current.get(hit["id"])
+            if (row is None or row["version"] != str(hit["version"])
+                    or any(row[key] != hit.get(key) for key in fields)):
+                invalid += 1
+        return invalid
+
     # ------------------------------------------------------------ 对外检索入口
 
     async def search(
