@@ -4,30 +4,36 @@ import com.yuzhuang.auth.context.AuthContext;
 import com.yuzhuang.auth.context.AuthPrincipal;
 import com.yuzhuang.auth.security.SessionAccess;
 import com.yuzhuang.common.api.ApiResponse;
+import com.yuzhuang.common.enums.ResultCode;
+import com.yuzhuang.common.exception.BusinessException;
 import com.yuzhuang.event.dto.EventItem;
 import com.yuzhuang.event.service.EventStreamService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestHeader;
-import com.yuzhuang.common.enums.ResultCode;
-import com.yuzhuang.common.exception.BusinessException;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * 真实业务事件流接口（阶段 D）。
@@ -56,6 +62,29 @@ public class EventStreamController {
     private final EventStreamService eventStreamService;
     private final ScheduledExecutorService eventStreamScheduler;
 
+    // Per-instance aggregates only. No endpoint, caller details, request headers or unbounded labels.
+    private long opened;
+    private long active;
+    private final Map<String, Long> closedCounts = new TreeMap<>();
+
+    public record StreamStats(long opened, long active, Map<String, Long> closed) { }
+
+    public synchronized StreamStats streamStats() {
+        return new StreamStats(opened, active, Map.copyOf(closedCounts));
+    }
+
+    private synchronized void opened() {
+        opened++;
+        active++;
+        log.info("[events] stream opened active={} opened={}", active, opened);
+    }
+
+    private synchronized void closed(String reason) {
+        active--;
+        long count = closedCounts.merge(reason, 1L, Long::sum);
+        log.info("[events] stream closed reason={} count={} active={}", reason, count, active);
+    }
+
     public EventStreamController(EventStreamService eventStreamService,
                                  ScheduledExecutorService eventStreamScheduler,
                                  SessionAccess sessions) {
@@ -82,34 +111,45 @@ public class EventStreamController {
         SseEmitter emitter = new SseEmitter(STREAM_TIMEOUT_MS);
         AtomicReference<ScheduledFuture<?>> scheduled = new AtomicReference<>();
         AtomicBoolean closed = new AtomicBoolean();
-        Runnable stop = () -> {
+        AtomicBoolean resume = new AtomicBoolean(cursor.get() != null);
+        opened();
+        Consumer<String> stop = reason -> {
             if (closed.compareAndSet(false, true)) {
                 ScheduledFuture<?> task = scheduled.get();
                 if (task != null) task.cancel(false);
+                closed(reason);
             }
         };
-        emitter.onCompletion(stop);
-        emitter.onError(error -> stop.run());
+        emitter.onCompletion(() -> stop.accept("complete"));
+        emitter.onError(error -> stop.accept("transport"));
         emitter.onTimeout(() -> {
-            stop.run();
+            stop.accept("timeout");
             emitter.complete();
         });
 
         // The scheduler has no request ThreadLocal. Re-evaluate grants using the original principal.
-        ScheduledFuture<?> task = eventStreamScheduler.scheduleWithFixedDelay(() -> {
+        Runnable tick = () -> {
             if (closed.get()) return;
             try {
                 sessions.requireCurrent(principal, false);
                 if (!Objects.equals(scope, eventStreamService.resolveScope(principal))) {
-                    emitter.send(SseEmitter.event().name("reset").id("").data("scope"));
-                    stop.run();
-                    emitter.complete();
+                    reset(emitter, stop, "scope");
+                    return;
+                }
+                if (resume.getAndSet(false) && eventStreamService.requiresReset(scope, cursor.get(), BATCH)) {
+                    reset(emitter, stop, "window");
                     return;
                 }
                 List<EventItem> items = eventStreamService.recentByScope(scope, cursor.get(), BATCH);
                 // A logout, account change or grant revision may have committed while
                 // the database was reading this batch. Never publish that stale snapshot.
-                if (!items.isEmpty()) sessions.requireCurrent(principal, false);
+                if (!items.isEmpty()) {
+                    sessions.requireCurrent(principal, false);
+                    if (!Objects.equals(scope, eventStreamService.resolveScope(principal))) {
+                        reset(emitter, stop, "scope");
+                        return;
+                    }
+                }
                 for (EventItem item : items) {
                     if (closed.get()) return;
                     emitter.send(SseEmitter.event().id(item.getId().toString()).name("event").data(item));
@@ -118,15 +158,46 @@ public class EventStreamController {
                 if (items.isEmpty()) {
                     emitter.send(SseEmitter.event().comment("hb"));
                 }
-            } catch (IOException | RuntimeException failure) {
-                stop.run();
+            } catch (IOException transport) {
+                // Servlet containers signal the failed write through the async error callback.
+                stop.accept("transport");
+            } catch (BusinessException denied) {
+                stop.accept(ResultCode.UNAUTHORIZED.getCode().equals(denied.getCode())
+                        || ResultCode.FORBIDDEN.getCode().equals(denied.getCode()) ? "session" : "dependency");
+                emitter.complete();
+            } catch (RuntimeException failure) {
+                stop.accept("exception");
                 log.debug("[events] stream closed type={}", failure.getClass().getSimpleName());
                 emitter.complete();
             }
-        }, 0L, POLL_SECONDS, TimeUnit.SECONDS);
-        scheduled.set(task);
-        if (closed.get() && !task.isCancelled()) task.cancel(false);
+        };
+        try {
+            ScheduledFuture<?> task = eventStreamScheduler.scheduleWithFixedDelay(tick, 0L, POLL_SECONDS, TimeUnit.SECONDS);
+            scheduled.set(task);
+            if (closed.get() && !task.isCancelled()) task.cancel(false);
+        } catch (RuntimeException failure) {
+            stop.accept("scheduler");
+            throw new BusinessException(ResultCode.DEPENDENT_SERVICE_ERROR, "事件流暂不可用");
+        }
         return emitter;
+    }
+
+    private static void reset(SseEmitter emitter, Consumer<String> stop, String reason) throws IOException {
+        emitter.send(SseEmitter.event().name("reset").id("").data(reason));
+        stop.accept(reason);
+        emitter.complete();
+    }
+
+    /** A client disconnect can also arrive on the servlet's final asynchronous dispatch. */
+    @ExceptionHandler(IOException.class)
+    public void disconnected(IOException error, HttpServletRequest request, HttpServletResponse response)
+            throws IOException {
+        if (response.isCommitted() && "/api/v1/events/stream".equals(request.getRequestURI())
+                && response.getContentType() != null && response.getContentType().startsWith(MediaType.TEXT_EVENT_STREAM_VALUE)) {
+            // The response is already an SSE stream. Writing another JSON response is invalid.
+            return;
+        }
+        throw error;
     }
 
     private static Long parseCursor(String value) {

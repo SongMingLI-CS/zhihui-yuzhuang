@@ -31,6 +31,8 @@ export function LiveEventFeed() {
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feed] = useState(() => new EventReconciler());
+  const [checked, setChecked] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Always refresh the whole visible window. Older ids can commit late or change status.
   const poll = useCallback(async () => {
@@ -41,6 +43,7 @@ export function LiveEventFeed() {
       if (!merged) return;
       setConfirmed(true);
       setEvents(merged);
+      setChecked(new Date().toLocaleString('zh-CN', { hour12: false }));
       setError(null);
     } catch (err) {
       if (feed.finish(request, []) === null) return;
@@ -52,12 +55,25 @@ export function LiveEventFeed() {
 
   useEffect(() => {
     let active = true;
+    let openedOnce = false;
+    let justReset = false;
     void poll();
     const timer = window.setInterval(() => void poll(), 15_000);
     const source = typeof EventSource === 'undefined' ? null
       : new EventSource(EVENT_STREAM_URL, { withCredentials: true });
     source?.addEventListener('open', () => {
-      if (active) setConnected(true);
+      if (!active) return;
+      setConnected(true);
+      justReset = false;
+      // The account's visible tenants can change while offline even if the old cursor still exists.
+      if (openedOnce) {
+        feed.reset();
+        setConfirmed(false);
+        setChecked(null);
+        setEvents([]);
+        void poll();
+      }
+      openedOnce = true;
     });
     source?.addEventListener('event', (frame) => {
       if (!active) return;
@@ -70,18 +86,29 @@ export function LiveEventFeed() {
         // A malformed frame cannot replace the last complete snapshot.
       }
     });
-    source?.addEventListener('reset', () => {
+    source?.addEventListener('reset', (frame) => {
       if (!active) return;
+      setConnected(false);
+      justReset = true;
+      setNotice((frame as MessageEvent<string>).data === 'scope'
+        ? '授权范围已变化，已清空原列表。'
+        : '游标已失效或事件超出续传范围，已重置列表。');
       feed.reset();
       setConfirmed(false);
+      setChecked(null);
       setEvents([]);
       void poll();
     });
     if (source) source.onerror = () => {
       if (!active) return;
       setConnected(false);
+      if (justReset) {
+        justReset = false;
+        return;
+      }
       feed.reset();
       setConfirmed(false);
+      setChecked(null);
       setEvents([]);
       void poll();
     };
@@ -92,7 +119,7 @@ export function LiveEventFeed() {
       source?.close();
     };
   }, [feed, poll]);
-  const recent = events.slice(0, 20);
+  const recent = confirmed ? events.slice(0, 20) : [];
 
   return (
     <section aria-label="业务事件流" className="flex h-full min-h-[220px] flex-col">
@@ -118,6 +145,10 @@ export function LiveEventFeed() {
         </button>
       </div>
 
+      <div className="px-3 pt-2 text-[11px] leading-5 text-slate-600">
+        <p>{notice}仅展示当前授权范围内最近 20 条事件。</p>
+        <p>{checked && confirmed ? '最近核对 ' + checked + '（本机时间）' : '尚未核对最新快照'}</p>
+      </div>
       {error && <p role="alert" className="px-3 pt-2 text-[11px] text-red-800">{error}</p>}
 
       {recent.length === 0 ? !error && (

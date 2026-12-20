@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -77,7 +78,24 @@ public class EventStreamService {
 
     /** 拉取事件（afterId 为游标，null 表示最新一批）。 */
     public List<EventItem> recent(AuthPrincipal principal, Long afterId, Integer limit) {
-        return recentByScope(resolveScope(principal), afterId, limit);
+        Set<String> scope = resolveScope(principal);
+        List<EventItem> rows = recentByScope(scope, afterId, limit);
+        if (!rows.isEmpty() && !Objects.equals(scope, resolveScope(principal))) {
+            throw new BusinessException(ResultCode.FORBIDDEN, "授权范围已变化，请重新获取事件");
+        }
+        return rows;
+    }
+
+    /**
+     * A browser cursor is a hint, never an acknowledgement. Resume only if the referenced
+     * row is still visible and no more than one batch follows it. The dashboard regularly
+     * refreshes the complete visible window to repair late commits and status changes.
+     */
+    public boolean requiresReset(Set<String> scope, long cursor, int batch) {
+        if (scope != null && scope.isEmpty()) return true;
+        int count = Math.min(MAX_LIMIT, Math.max(1, batch)) + 1;
+        return outboxEventMapper.selectEventsAfter(scope, null, count).stream()
+                .noneMatch(row -> Objects.equals(row.getId(), cursor));
     }
 
     /**

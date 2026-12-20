@@ -1262,7 +1262,12 @@ paths:
     get:
       tags: [事件流]
       summary: 真实业务事件 SSE 流（5 分钟自动断开，浏览器自动重连）
-      description: 需 JWT。按事件 id 续传，非提交顺序。范围变化时以 reset 清空客户端窗口。另以 recent 定期核对状态和晚到记录。
+      description: |
+        需有效会话。按事件编号续传，编号不代表提交顺序。首次取最近 50 条。
+        Last-Event-ID 须位于当前可见的最新 51 条内。游标不存在、不可见、在未来或超出窗口时发送 reset。
+        reset 的 id 为空，data 为 window 或 scope，分别表示无法续传和授权范围变化。
+        客户端丢弃旧窗口，清空游标并按当前权限重新拉取 recent。重连和定期核对都要处理晚提交与状态变化。
+        验权失败会关闭已有连接。关闭前已送达的记录无法撤回。
       parameters:
         - in: header
           name: Last-Event-ID
@@ -1270,11 +1275,13 @@ paths:
       responses:
         '400': { description: 游标格式或范围无效 }
         '200':
-          description: "text/event-stream（event 含 id 和摘要 JSON，reset 的 id 为空）"
+          description: "text/event-stream（event 含 id 和摘要 JSON，reset 的 id 为空，data 是 window 或 scope）"
           content:
             text/event-stream:
               schema: { type: string }
+        '401': { description: 首次握手会话无效或过期（A1002） }
         '403': { description: 角色无权（A1003） }
+        '503': { description: 无法校验会话或调度流任务（C5002） }
   /api/v1/orders/guest/list:
     post:
       parameters:
