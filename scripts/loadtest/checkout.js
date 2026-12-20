@@ -4,16 +4,19 @@ import { check } from 'k6';
 import { Counter, Trend } from 'k6/metrics';
 import { assess, checkFixture, classify } from './contract.mjs';
 
-const BASE_URL = __ENV.BASE_URL || 'http://localhost';
-const SKU_ID = Number(__ENV.SKU_ID || 1001);
+const BASE_URL = __ENV.BASE_URL;
+const SKU_ID = Number(__ENV.SKU_ID);
 const STOCK = Number(__ENV.STOCK);
-const TENANT_ID = __ENV.TENANT_ID || 'tenant_yuzhuang_001';
+const TENANT_ID = __ENV.TENANT_ID;
 
 const PRICE = Number(__ENV.UNIT_PRICE);
 const RUN_ID = __ENV.RUN_ID;
-if (!Number.isSafeInteger(STOCK) || STOCK < 2 || !Number.isSafeInteger(SKU_ID) || SKU_ID < 1 ||
-    !Number.isFinite(PRICE) || PRICE < 0.01 || !RUN_ID || !/^[A-Za-z0-9_-]{1,50}$/.test(RUN_ID)) {
-  throw new Error('Provide fixture STOCK >= 2, SKU_ID, UNIT_PRICE and a fresh RUN_ID');
+if (!BASE_URL || !/^https?:\/\/(?:[A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?$/.test(BASE_URL) ||
+    !TENANT_ID || TENANT_ID === 'global' || !/^[A-Za-z0-9_.-]{1,64}$/.test(TENANT_ID) ||
+    !Number.isSafeInteger(STOCK) || STOCK < 2 || !Number.isSafeInteger(SKU_ID) || SKU_ID < 1 ||
+    !Number.isFinite(PRICE) || PRICE < 0.01 || !Number.isSafeInteger(Math.round(PRICE * 100)) ||
+    Number(PRICE.toFixed(2)) !== PRICE || !RUN_ID || !/^[A-Za-z0-9_-]{1,50}$/.test(RUN_ID)) {
+  throw new Error('Provide isolated BASE_URL, TENANT_ID, fixture STOCK >= 2, SKU_ID, UNIT_PRICE and a fresh RUN_ID');
 }
 const latency = new Trend('checkout_latency_ms', true);
 const created = new Counter('checkout_created');
@@ -25,6 +28,7 @@ const fixture = new Counter('fixture_created');
 const empty = new Counter('fixture_empty');
 
 export const options = {
+  maxRedirects: 0,
   scenarios: {
     idempotency: { executor: 'per-vu-iterations', vus: 20, iterations: 1, exec: 'idempotentCheckout' },
     oversell: { executor: 'shared-iterations', vus: 30, iterations: STOCK * 3, exec: 'racingCheckout' },
@@ -62,7 +66,7 @@ function matchesStock(stock) {
   const response = http.get(BASE_URL + '/api/v1/products/' + SKU_ID, {
     headers: { 'X-Tenant-Id': TENANT_ID }, tags: { endpoint: 'fixture' },
   });
-  return response.status === 200 && checkFixture(responseBody(response), SKU_ID, PRICE, stock);
+  return response.status === 200 && checkFixture(responseBody(response), SKU_ID, PRICE, stock, TENANT_ID);
 }
 
 function checkout(key, originalOrder) {

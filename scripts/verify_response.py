@@ -1,5 +1,6 @@
 """Read one gateway response on stdin. Emit no request data or raw response bodies."""
 
+from datetime import date, datetime, timedelta, timezone
 import json
 import math
 import os
@@ -39,8 +40,19 @@ def is_citation(row):
     if not isinstance(row, dict):
         return False
     score = row.get("similarityScore")
+    start, end = row.get("validFrom"), row.get("validUntil")
+    if start is not None or end is not None:
+        if not all(isinstance(v, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", v) for v in (start, end)):
+            return False
+        try:
+            if not date.fromisoformat(start) <= datetime.now(timezone(timedelta(hours=8))).date() <= date.fromisoformat(end):
+                return False
+        except ValueError:
+            return False
+    page = row.get("pageNumber")
     return (
-        row.get("tenantId") == "global" and positive(row.get("version"))
+        (page is None or (positive(page) and page < 2**53))
+        and row.get("tenantId") == "global" and positive(row.get("version")) and row["version"] < 2**53
         and text(row.get("contentSha256"))
         and re.fullmatch(r"[a-f0-9]{64}",row["contentSha256"]) is not None
         and text(row.get("docTitle")) and text(row.get("chunkText"))
@@ -67,6 +79,10 @@ def check_payload(op, payload):
         return {item["id"] for item in data} == {1001, 1002, 1003}
     if not isinstance(data, dict):
         return False
+    if op == "backend-health":
+        return data.get("status") == data.get("db") == "UP"
+    if op == "ai-health":
+        return data.get("status") == "ok" and data.get("database") == "connected"
     if op == "checkout":
         return (
             text(data.get("queryToken"))
@@ -81,13 +97,31 @@ def check_payload(op, payload):
         if (not isinstance(citations, list) or not citations
                 or not all(is_citation(c) for c in citations) or not text(data.get("answer"))):
             return False
+        # Keep the gate aligned with the web and H5 presentQa publication contract.
+        revisions = {}
+        for row in citations:
+            revision = (row["version"], row["contentSha256"], row.get("validFrom"), row.get("validUntil"))
+            if revisions.setdefault(row["docTitle"], revision) != revision:
+                return False
         if data.get("mode") == "evidence_only":
             return op == "qa"
-        pattern = r"\[依据([1-9][0-9]{0,5})\]"
-        refs = re.findall(pattern, data["answer"])
-        return (data.get("mode") == "generated" and bool(refs)
-                and all(int(r) <= len(citations) for r in refs)
-                and "[依据" not in re.sub(pattern, "", data["answer"]))
+        if data.get("mode") != "generated" or len(data["answer"]) > 2400:
+            return False
+        used = set()
+        split = re.compile(r"[。！？!?\n]+").split
+        for line in split(data["answer"].replace("。[依据", "[依据")):
+            if not line.strip():
+                continue
+            match = re.fullmatch(r"([^\[\]]+)\[依据([1-9][0-9]{0,5})\]", line.strip())
+            if not match:
+                return False
+            claim, index = match[1].strip(), int(match[2])
+            if not claim or index in used or index > len(citations):
+                return False
+            if not any(sentence.strip() == claim for sentence in split(citations[index - 1]["chunkText"])):
+                return False
+            used.add(index)
+        return bool(used)
     if op == "marketing":
         copies = data.get("copies")
         if not isinstance(copies, list) or not copies or not all(isinstance(c, dict) for c in copies):

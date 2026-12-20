@@ -2,7 +2,7 @@
 
 仅适用于一次性隔离测试店铺。脚本会实际占用库存并留下订单。每轮使用新 RUN_ID，确认没有其他写入、超时回补、登录态或跨店干扰。原来的登录压力探针与库存判断相互干扰，已从交易验证中拆出。该脚本不提供限流结论。没有运行 k6 前不得引用性能数据。
 
-离线执行 `node scripts/loadtest/test_contract.mjs` 检查纯函数。隔离环境具备 k6 时再指定 BASE_URL、TENANT_ID、SKU_ID、STOCK、UNIT_PRICE、RUN_ID 运行 `k6 run scripts/loadtest/checkout.js`。STOCK 和 UNIT_PRICE 必须取本轮夹具初值。STOCK 至少为 2。RATE、吞吐和延时预算需在目标环境单独定义。
+离线执行 `node scripts/loadtest/test_contract.mjs` 检查纯函数。隔离环境具备 k6 时再指定 BASE_URL、TENANT_ID、SKU_ID、STOCK、UNIT_PRICE、RUN_ID 运行 `k6 run scripts/loadtest/checkout.js`。BASE_URL 只填站点源，不能带路径。所有变量均需显式提供。脚本不跟随重定向，只允许本次隔离店铺自行持有的 SKU，禁止用 global 共享库存做压力夹具。STOCK 和 UNIT_PRICE 必须取本轮夹具初值，单价精确到分。STOCK 至少为 2。RATE、吞吐和延时预算需在目标环境单独定义。
 
 1. setup 按商品详情核验初始库存与单价，使用新购买标识提交一件，要求返回新单且库存恰减一。
 2. 二十个用户并发重放已提交标识，每次都应返回同一订单号且 replayed 为真。它验证已提交重放，不证明首次并发竞争。

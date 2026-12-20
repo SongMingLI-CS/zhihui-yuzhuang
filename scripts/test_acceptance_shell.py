@@ -32,13 +32,25 @@ def fixtures(scenario):
               for c in ("MOMENTS", "RED_BOOK")]
     response = {
         "health": {"state":"UP"},
+        "backend": {"status":"UP","db":"UP"},
+        "ai": {"status":"ok","database":"connected"},
         "products":[dict(skuCode="SKU100"+str(i), id=1000+i, tenantId="fixture", price=68, stock=5, status="ON_SALE") for i in range(1,4)],
         "checkout":dict(order,queryToken=PROOF,replayed=False),
         "lookup":dict(order, fulfillmentStatus="PENDING",recipientPhoneMasked="***"),
-        "qa":dict(mode="generated",answer="示例[依据1]",citations=[citation]),
+        "qa":dict(mode="generated",answer="fictional[依据1]",citations=[citation]),
         "marketing":dict(taskId=42,mode="model",templateStages=[],replayed=False,
                          review_status="PENDING_HUMAN_REVIEW",compliance={"passed":True},copies=copies),
     }
+    if scenario == "bad_backend":
+        response["backend"]["db"]="DOWN"
+    if scenario == "bad_ai":
+        response["ai"]["database"]="unavailable"
+    if scenario == "missing_db":
+        response["backend"]={}
+    if scenario == "unverified_answer":
+        response["qa"]["answer"]="not the source[依据1]"
+    if scenario == "missing_claim":
+        response["qa"]["answer"]="fictional[依据1]。无依据"
     if scenario == "wrong_order":
         response["lookup"]["orderNo"] = "ORD" + "9"*21
     if scenario == "lookup_leak":
@@ -94,7 +106,9 @@ curl() {
         /ai/v1/qa/ask) kind=qa;;
         /ai/v1/marketing/generate) kind=marketing;;
         /api/v1/products) kind=products;;
-        /healthz|/api/v1/healthz|/ai/v1/healthz|/b/|/h5/) kind=health;;
+        /api/v1/healthz) kind=backend;;
+        /ai/v1/healthz) kind=ai;;
+        /healthz|/b/|/h5/) kind=health;;
         *) return 94;;
     esac
     printf '%s %s\n' "$method" "$kind" >> fixture.log
@@ -139,6 +153,10 @@ class OfflineShell(unittest.TestCase):
                        MARKETING_HEADERS_FILE="headers",CASE=scenario,QA_DOC_SHA256=EXPECTED,
                        QA_DOC_VERSION="3",CHECK_NO=NUMBER,CHECK_PROOF=PROOF,
                        GATEWAY_WAIT="1",BACKEND_WAIT="1",AI_WAIT="1",WEB_WAIT="1",WAIT_STEP="1")
+            if scenario == "no_shop":
+                env.pop("TENANT_ID")
+            if scenario == "no_gateway":
+                env.pop("BASE_URL")
             if scenario == "no_identity":
                 env.pop("MARKETING_HEADERS_FILE")
             if scenario == "no_target":
@@ -155,7 +173,9 @@ class OfflineShell(unittest.TestCase):
             if expected==0:
                 self.assertEqual(lines.count("POST lookup"),1)
                 self.assertEqual(lines.count("POST checkout"),1)
-            if scenario in {"empty","wrong_shop","wrong_price","wrong_id"}:
+            if scenario in {"no_shop","no_gateway"}:
+                self.assertFalse(lines)
+            if scenario in {"empty","wrong_shop","wrong_price","wrong_id","bad_backend","bad_ai","missing_db"}:
                 self.assertFalse(any(line.startswith("POST") for line in lines))
             if scenario in {"replay","http409","timeout","broken","wrong_order","lookup_leak"}:
                 self.assertNotIn("POST marketing", lines)
@@ -167,9 +187,9 @@ class OfflineShell(unittest.TestCase):
         for script,extra in [
             ("verify_gateway",["empty","wrong_price","wrong_shop","wrong_id","missing_channel","unpersisted","no_identity"]),
             ("verify_all_stack",["empty","wrong_price","wrong_shop","wrong_id","wrong_source","wrong_version","unreferenced_target",
-                                 "refused","evidence","no_target"]),
+                                 "refused","evidence","no_target","unverified_answer","missing_claim"]),
         ]:
-            for case in ["ok","replay","http409","timeout","broken","wrong_order","lookup_leak",*extra]:
+            for case in ["ok","replay","http409","timeout","broken","wrong_order","lookup_leak","bad_backend","bad_ai","missing_db","no_shop","no_gateway",*extra]:
                 expected = 0 if case=="ok" else (2 if case.startswith("no_") else 1)
                 with self.subTest(script=script,scenario=case):
                     self.run_one(script,case,expected)

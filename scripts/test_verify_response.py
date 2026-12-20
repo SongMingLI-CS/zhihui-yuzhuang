@@ -23,9 +23,21 @@ class Acceptance(unittest.TestCase):
             self.assertFalse(check_payload("checkout",{"code":code,"data":valid}))
 
     def test_citations_are_validated_as_data(self):
-        cite={"contentSha256":"a"*64,"docTitle":"fixture","version":1,"tenantId":"global","chunkText":"excerpt","similarityScore":0.4}
+        cite={"contentSha256":"a"*64,"docTitle":"fixture","version":1,"tenantId":"global","chunkText":"参考。不要摘取半句。","similarityScore":0.4}
         data={"mode":"generated","answer":"参考[依据1]","citations":[cite]}
         self.assertTrue(check_payload("qa",ok(data)))
+        self.assertTrue(check_payload("generated",ok({**data,"answer":"参考。[依据1]"})))
+        other = {**cite,"chunkText":"另一句","docTitle":"other"}
+        self.assertTrue(check_payload("generated",ok({**data,"answer":"另一句[依据2]。参考[依据1]。","citations":[cite,other]})))
+        for answer in ["摘取半句[依据1]", "参考[依据1]。无来源", "参考[依据1]。参考[依据1]", "[依据1]", "甲"*2401+"[依据1]"]:
+            self.assertFalse(check_payload("qa",ok({**data,"answer":answer})))
+        for update in [{"pageNumber":False}, {"pageNumber":0}, {"version":2**53},
+                       {"validFrom":"2001-01-01"}, {"validUntil":"2100-01-01"},
+                       {"validFrom":"2001-01-01","validUntil":"2002-01-01"},
+                       {"validFrom":"2001-02-29","validUntil":"2100-01-01"}]:
+            self.assertFalse(check_payload("qa",ok({**data,"citations":[{**cite,**update}]})))
+        for change in [{"version":2},{"contentSha256":"b"*64}]:
+            self.assertFalse(check_payload("qa",ok({**data,"citations":[cite,{**cite,**change}]})))
         self.assertTrue(check_payload("qa",ok({**data,"mode":"evidence_only"})))
         self.assertFalse(check_payload("generated",ok({**data,"mode":"evidence_only"})))
         for patch in ({"mode":"refused"},{"citations":[]},{"citations":None},
@@ -58,6 +70,17 @@ class Acceptance(unittest.TestCase):
                       {"replayed":True},{"replayed":"true"},{"templateStages":["MOMENTS"]},{"mode":"mixed"},{"mode":"template"},
                       {"copies":[{**record["copies"][0],"call_to_action":""}]}):
             self.assertFalse(check_payload("marketing",ok({**record,**patch})))
+
+    def test_healthy_requires_the_expected_database_for_each_upstream(self):
+        java = ok({"status":"UP","db":"UP"})
+        ai = ok({"status":"ok","database":"connected"})
+        self.assertTrue(check_payload("backend-health",java))
+        self.assertTrue(check_payload("ai-health",ai))
+        for payload in [ok({}),ok(None),ok({"status":"ok","database":"unavailable"}),ok({"status":"UP","db":"DOWN"})]:
+            self.assertFalse(check_payload("backend-health",payload))
+            self.assertFalse(check_payload("ai-health",payload))
+        self.assertFalse(check_payload("backend-health",ai))
+        self.assertFalse(check_payload("ai-health",java))
 
     def test_invalid_json_and_unknown_payloads_fail_closed(self):
         for text in ('{','null','{"code":"bad","code":"00000"}','[]','{"x":NaN}'):

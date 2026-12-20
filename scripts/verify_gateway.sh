@@ -15,7 +15,7 @@
 #
 # 不打印请求或响应体。缺少测试身份时不发起写请求。
 # 用法：bash scripts/verify_gateway.sh
-#   环境变量：GATEWAY_HOST(默认 localhost) / GATEWAY_PORT(默认 80)
+#   必填环境变量：获准的隔离站点 BASE_URL 和测试店铺 TENANT_ID
 # ============================================================
 set -u
 set -o pipefail
@@ -31,10 +31,12 @@ if [ -z "${MARKETING_HEADERS_FILE:-}" ] || [ ! -r "$MARKETING_HEADERS_FILE" ]; t
     exit 2
 fi
 
-TENANT_ID="${TENANT_ID:-tenant_yuzhuang_001}"
-GATEWAY_HOST="${GATEWAY_HOST:-localhost}"
-GATEWAY_PORT="${GATEWAY_PORT:-80}"
-BASE_URL="${BASE_URL:-http://${GATEWAY_HOST}:${GATEWAY_PORT}}"
+# Refuse accidental writes to a default shop or a local service.
+if ! [[ "${BASE_URL:-}" =~ ^https?://([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\])(:[0-9]{1,5})?$ ]] ||
+   ! [[ "${TENANT_ID:-}" =~ ^[a-zA-Z0-9_.-]{1,64}$ ]] || [ "$TENANT_ID" = global ]; then
+    printf '%s\n' "请明确指定获准的隔离站点 BASE_URL（仅源）及测试店铺 TENANT_ID。" >&2
+    exit 2
+fi
 
 # 探针超时 / 就绪等待
 CONNECT_TIMEOUT="${CONNECT_TIMEOUT:-5}"
@@ -83,24 +85,18 @@ verify_lookup() {
 check_body() { TENANT_ID="$TENANT_ID" "$PYTHON" -B "$SCRIPT_DIR/verify_response.py" "$1" <"$BODY_FILE"; }
 get_code() { check_body code || printf '%s' INVALID; }
 
-# 等待直到谓词函数（环境变量 PREDICATE_OK=1 由调用方设置）满足；返回 0 成功
+# HTTP and upstream-specific database state must agree.
 wait_until() {
-    local name="$1" max_wait="$2" url="$3"
-    shift 3
-    local waited=0 ok=1
-    while [ "${waited}" -lt "${max_wait}" ]; do
-        local http
-        http="$(perform GET "${url}" "$@")"
-        local code
-        code="$(get_code)"
-        if [ "${http}" = "200" ] && [ "${code}" = "00000" ]; then
-            ok=0
-            break
+    local check="$1" max_wait="$2" url="$3" waited=0 http
+    while [ "$waited" -lt "$max_wait" ]; do
+        http="$(perform GET "$url")"
+        if [ "$http" = "200" ] && check_body "$check"; then
+            return 0
         fi
         waited=$((waited + WAIT_STEP))
-        sleep "${WAIT_STEP}"
+        sleep "$WAIT_STEP"
     done
-    return ${ok}
+    return 1
 }
 
 pass() { PASS_COUNT=$((PASS_COUNT + 1)); printf '%s[PASS]%s %s\n' "${GREEN}" "${NC}" "$1"; }
@@ -132,7 +128,7 @@ fi
 # ============================================================
 echo
 echo "${BOLD}[2/5] backend /api/v1/healthz${NC}"
-if wait_until "backend" "${BACKEND_WAIT}" "${BASE_URL}/api/v1/healthz"; then
+if wait_until "backend-health" "${BACKEND_WAIT}" "${BASE_URL}/api/v1/healthz"; then
     pass "GET /api/v1/healthz -> HTTP 200 code=00000（Postgres 已连通）"
 else
     local_http="$(perform GET "${BASE_URL}/api/v1/healthz")"
@@ -144,7 +140,7 @@ fi
 # ============================================================
 echo
 echo "${BOLD}[3/5] ai-service /ai/v1/healthz${NC}"
-if wait_until "ai-service" "${AI_WAIT}" "${BASE_URL}/ai/v1/healthz"; then
+if wait_until "ai-health" "${AI_WAIT}" "${BASE_URL}/ai/v1/healthz"; then
     pass "GET /ai/v1/healthz -> HTTP 200 code=00000（Postgres 已连通）"
 else
     local_http="$(perform GET "${BASE_URL}/ai/v1/healthz")"

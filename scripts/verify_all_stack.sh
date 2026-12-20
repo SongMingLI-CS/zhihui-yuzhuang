@@ -15,8 +15,7 @@
 # 失败仅报告状态与业务码，不回显请求、凭证或响应内容。
 #
 # 用法：bash scripts/verify_all_stack.sh
-#   环境变量：GATEWAY_HOST(默认 localhost) / GATEWAY_PORT(默认 80)
-#             TENANT_ID(默认 tenant_yuzhuang_001)
+#   必填环境变量：获准的隔离站点 BASE_URL 和测试店铺 TENANT_ID
 #   提供隔离环境已审核公共文档的 QA_DOC_SHA256、QA_DOC_VERSION。
 #   QA_REQUIRE_GENERATED=1 时仅接受带对应标引的生成答案。
 # ============================================================
@@ -34,10 +33,12 @@ if ! "$PYTHON" -B "$SCRIPT_DIR/verify_response.py" qa-config; then
     exit 2
 fi
 
-GATEWAY_HOST="${GATEWAY_HOST:-localhost}"
-GATEWAY_PORT="${GATEWAY_PORT:-80}"
-BASE_URL="${BASE_URL:-http://${GATEWAY_HOST}:${GATEWAY_PORT}}"
-TENANT_ID="${TENANT_ID:-tenant_yuzhuang_001}"
+# Refuse accidental writes to a default shop or a local service.
+if ! [[ "${BASE_URL:-}" =~ ^https?://([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\])(:[0-9]{1,5})?$ ]] ||
+   ! [[ "${TENANT_ID:-}" =~ ^[a-zA-Z0-9_.-]{1,64}$ ]] || [ "$TENANT_ID" = global ]; then
+    printf '%s\n' "请明确指定获准的隔离站点 BASE_URL（仅源）及测试店铺 TENANT_ID。" >&2
+    exit 2
+fi
 
 # 探针超时 / 就绪等待
 CONNECT_TIMEOUT="${CONNECT_TIMEOUT:-5}"
@@ -104,30 +105,16 @@ record() {
 pass() { printf '%s[PASS]%s %s\n' "${GREEN}" "${NC}" "$1"; }
 fail() { printf '%s[FAIL]%s %s\n' "${RED}" "${NC}" "$1"; }
 
-# 等待直到 HTTP 200（可选：再校验 code=00000）；$1 名称 $2 最大等待 $3 url，其余为 curl 参数
+# Only the static H5 surface has no JSON health contract.
 wait_ok() {
-    local name="$1" max_wait="$2" url="$3"
-    shift 3
-    local check_code=1
-    if [ "${1:-}" = "--code-ok" ]; then
-        check_code=0
-        shift
-    fi
-    local waited=0
-    while [ "${waited}" -lt "${max_wait}" ]; do
-        local http
-        http="$(perform GET "${url}" "$@")"
-        if [ "${http}" = "200" ]; then
-            if [ "${check_code}" -eq 0 ]; then
-                if [ "$(get_code)" = "00000" ]; then
-                    return 0
-                fi
-            else
-                return 0
-            fi
+    local check="$1" max_wait="$2" url="$3" waited=0 http
+    while [ "$waited" -lt "$max_wait" ]; do
+        http="$(perform GET "$url")"
+        if [ "$http" = "200" ] && { [ "$check" = h5 ] || check_body "$check"; }; then
+            return 0
         fi
         waited=$((waited + WAIT_STEP))
-        sleep "${WAIT_STEP}"
+        sleep "$WAIT_STEP"
     done
     return 1
 }
@@ -160,7 +147,7 @@ fi
 # ============================================================
 echo
 echo "${BOLD}[2/8] backend /api/v1/healthz${NC}"
-if wait_ok "backend" "${BACKEND_WAIT}" "${BASE_URL}/api/v1/healthz" --code-ok; then
+if wait_ok "backend-health" "${BACKEND_WAIT}" "${BASE_URL}/api/v1/healthz"; then
     pass "GET /api/v1/healthz -> HTTP 200 code=00000（Postgres 已连通）"
     record 2 "backend /api/v1/healthz" "PASS"
 else
@@ -174,7 +161,7 @@ fi
 # ============================================================
 echo
 echo "${BOLD}[3/8] ai-service /ai/v1/healthz${NC}"
-if wait_ok "ai-service" "${AI_WAIT}" "${BASE_URL}/ai/v1/healthz" --code-ok; then
+if wait_ok "ai-health" "${AI_WAIT}" "${BASE_URL}/ai/v1/healthz"; then
     pass "GET /ai/v1/healthz -> HTTP 200 code=00000（Postgres 已连通）"
     record 3 "ai-service /ai/v1/healthz" "PASS"
 else
