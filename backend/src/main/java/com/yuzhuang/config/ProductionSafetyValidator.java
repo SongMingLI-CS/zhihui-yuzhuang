@@ -39,6 +39,7 @@ public class ProductionSafetyValidator {
     private final String datasourcePassword;
     private final String sqlInitMode;
     private final String[] activeProfiles;
+    private final boolean migrationChecksEnabled;
 
     public ProductionSafetyValidator(AppEnvironment appEnvironment,
                                      @Value("${yuzhuang.auth.secret:}") String jwtSecret,
@@ -50,6 +51,8 @@ public class ProductionSafetyValidator {
         this.datasourcePassword = datasourcePassword;
         this.sqlInitMode = sqlInitMode;
         this.activeProfiles = environment.getActiveProfiles();
+        this.migrationChecksEnabled = "true".equalsIgnoreCase(
+                environment.getProperty("spring.flyway.enabled", "true"));
     }
 
     @PostConstruct
@@ -63,6 +66,9 @@ public class ProductionSafetyValidator {
         }
 
         // ---- 生产硬性约束 ----
+        if (!migrationChecksEnabled) {
+            throw new IllegalStateException("生产环境需要 spring.flyway.enabled=true 以核对迁移和数据库结构。");
+        }
         if (appEnvironment.isDemoEnabled()) {
             throw new IllegalStateException(
                     "生产环境禁止 DEMO_MODE/yuzhuang.demo.enabled=true：演示账号与演示数据不得进入生产。");

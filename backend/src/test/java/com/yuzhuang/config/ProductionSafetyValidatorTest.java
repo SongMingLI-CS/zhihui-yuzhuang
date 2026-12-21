@@ -25,6 +25,28 @@ class ProductionSafetyValidatorTest {
     }
 
     @Test
+    void production_requiresMigrationChecksEvenWithAnAlreadyMigratedDatabase() {
+        for (String value : new String[]{"false", "", "off", "0", "yes"}) {
+            var env = new MockEnvironment().withProperty("spring.flyway.enabled", value);
+            var check = new ProductionSafetyValidator(new AppEnvironment("production", false),
+                    STRONG_SECRET, java.util.UUID.randomUUID().toString(), "never", env);
+            assertThatThrownBy(check::validate).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("spring.flyway.enabled");
+        }
+    }
+
+    @Test
+    void explicitFlywayCheckIsAllowedAndTestsCanStillUseAnIsolatedSchema() {
+        var enabled = new MockEnvironment().withProperty("spring.flyway.enabled", "true");
+        var disabled = new MockEnvironment().withProperty("spring.flyway.enabled", "false");
+        assertThatCode(() -> new ProductionSafetyValidator(new AppEnvironment("production", false),
+                STRONG_SECRET, java.util.UUID.randomUUID().toString(), "never", enabled).validate())
+                .doesNotThrowAnyException();
+        assertThatCode(() -> new ProductionSafetyValidator(new AppEnvironment("test", false),
+                "", "", "never", disabled).validate()).doesNotThrowAnyException();
+    }
+
+    @Test
     void production_rejectsDemoMode() {
         assertThatThrownBy(() -> validator("production", true, STRONG_SECRET, "Str0ngPass!23", "never")
                 .validate())

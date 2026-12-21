@@ -41,3 +41,25 @@ if ($LASTEXITCODE -ne 0) { throw 'V21 校验未通过，暂停切换' }
 | P2104 | 选定的七个索引所属表、状态、键顺序、唯一性、主键和部分索引标志 | 同名过期索引改为索引指纹列 |
 
 四种物理漂移分别还原后再次通过。测试仅校验约定子集，无法证明部分索引的具体谓词、视图内容、全部约束、实际授权或各迁移校验值正确。还需运行 Flyway validate、验证会话撤销及业务行为，并在生产等价的隔离环境中演练整套应用的启动、滚动切换、备份还原和回退。若新增正式迁移，先评审版本组合和兼容性，再更新本测试，避免机械放宽历史检查。
+
+## 应用启动时实际检查的内容
+
+[VerifiedMigrationStrategy](../backend/src/main/java/com/yuzhuang/config/VerifiedMigrationStrategy.java) 交给 Spring Boot 的 Flyway 初始化器调用。上文只读 SQL 是额外的隔离演练，应用不会执行测试脚本。原迁移文件和已安装历史保持不变。
+
+1. [生产配置检查](../backend/src/main/java/com/yuzhuang/config/ProductionSafetyValidator.java) 拒绝显式关闭 spring.flyway.enabled。应用使用 public、标准历史表和顺序 SQL，要求开启迁移校验、关闭清库与自动建立基线。已经由独立作业升级时，应用仍核验并执行零项。测试环境可继续使用隔离的 H2 结构。
+2. 迁移前先分别通过应用连接和迁移连接读取当前库与服务端身份，核对库名、内部编号、服务端地址、端口、启动时刻与当前模式。身份不符先停止。允许同库的不同角色。只适用于固定连接目标的 PostgreSQL，代理改路由、分片、跨地址故障转移和迁移期间变更连接池仍须单独演练。请预先固定目标，不能把这些离散检查当作数据库锁。
+3. 校验本版迁移总数、版本顺序、SQL 校验值存在性和状态。升级前只接受连续成功前缀和待升级后缀。升级后由 Flyway 核对校验和，再查全部状态与连接目标。新增 V11 等版本须与本类的版本清单和测试同步评审。未来版本对当前应用不可用，禁止把开关关闭后强行回退。
+4. 用应用连接查询系统目录，核对 13 张表和活动会话视图的指定字段、八个业务唯一键或主键、流水唯一索引条件及五个关键列的类型与可空性。追踪 [UserMapper](../backend/src/main/java/com/yuzhuang/auth/mapper/UserMapper.java) 的会话校验、退出与过期清理，分别检查视图读取和撤销记录的读、插入、删除权限。按列授予所需读写权限也可通过。检查不读取业务行，不授予权限，不对数据库执行修复。
+5. 对账失败时停在当前实例，保留原库与迁移日志。先核实连接身份、版本包、实际结构与授权，必要时用批准的新目标恢复。迁移本身有独立提交边界。迁移后检查失败并不表示已经提交的 DDL 会自动撤销。滚动回退需要先确认目标程序能够识别现有结构。
+
+### 回归验证
+
+使用 [IsolatedMigrationIT](../backend/src/test/java/com/yuzhuang/order/IsolatedMigrationIT.java) 和 [ProductionSafetyValidatorTest](../backend/src/test/java/com/yuzhuang/config/ProductionSafetyValidatorTest.java)。前者复用 DeliveryLab，只接受现有 PostgreSQL 工具目录与 Redis 可执行文件，创建全新临时服务。以下命令供依赖已经缓存的隔离环境，在 backend 目录执行。
+
+~~~powershell
+mvn -o "-Dtest=ProductionSafetyValidatorTest,IsolatedMigrationIT" "-Dfixture.pgBin=<本机 PostgreSQL bin 绝对路径>" "-Dfixture.redisServer=<本机 redis-server 绝对路径>" test
+~~~
+
+本轮用已有缓存直接编译至 Java 17 并执行 JUnit。配置测试 11 项通过，编译夹具使用替代的开发常量。迁移测试通过，覆盖不安全设置、两个库错指、仅含陌生表的库、V8 升级、再次启动、结构漂移、权限撤回与合成 V11。另用临时 PostgreSQL 18.1 和 Spring Boot 3.5.7 的 FlywayAutoConfiguration 对照 16 个旧版和 30 个新版最小上下文。旧版接受的未来版本、错库、缺失撤销表均被拒绝。六个权限受限反例被拒，恢复权限及只授予所需列后可启动。双上下文竞争发生在同 JVM 的两个线程，另有上文独立 JVM 的迁移竞争记录。
+
+本轮缓存不含锁定的 Spring Boot 3.3.5 父 POM。上述 Maven 命令、完整应用与真实 HTTP 就绪、外部连接池回收和滚动回退仍待验证。目录探针覆盖列出的子集，不能代替全业务角色演练、会话失效行为验证或每项约束的验证。
