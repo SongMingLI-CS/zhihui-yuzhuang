@@ -88,6 +88,8 @@ public final class VerifiedMigrationStrategy implements FlywayMigrationStrategy 
 
     // Query only catalog data and existing privileges through the application pool.
     // UserMapper reads the session view and checks, inserts and expires revocations.
+    // Pin the V7 projection, join and both eligibility filters using PostgreSQL's catalog
+    // rendering. A new server version must pass the fixture before rollout. Only fold spaces.
     private static final String SCHEMA = """
             WITH relations(rel,kind,cols) AS (VALUES
                 ('t_product_sku','r','id tenant_id sku_code price stock version status'),
@@ -104,16 +106,21 @@ public final class VerifiedMigrationStrategy implements FlywayMigrationStrategy 
                 ('t_event_quarantine','r','stream_name subscriber record_id reason attempts status'),
                 ('t_event_redrive','r','event_id delivery_generation event_sha256 ticket reason'),
                 ('t_revoked_session','r','fingerprint expires_at_epoch')
-            ), keys(rel,idx,cols,pk,predicate) AS (VALUES
-                ('t_product_sku','uk_t_product_sku_tenant_code','tenant_id sku_code',false,NULL),
-                ('t_order','uk_t_order_no','order_no',false,NULL),
-                ('t_order','uk_t_order_idempotency','tenant_id idempotency_key',false,NULL),
-                ('t_order','uk_order_channel_receipt','tenant_id pay_channel pay_trade_no',false,
+            ), keys(rel,idx,cols,pk,is_unique,predicate) AS (VALUES
+                ('t_product_sku','uk_t_product_sku_tenant_code','tenant_id sku_code',false,true,NULL),
+                ('t_order','uk_t_order_no','order_no',false,true,NULL),
+                ('t_order','uk_t_order_idempotency','tenant_id idempotency_key',false,true,NULL),
+                ('t_order','uk_order_channel_receipt','tenant_id pay_channel pay_trade_no',false,true,
                     'pay_channel IS NOT NULL AND pay_trade_no IS NOT NULL'),
-                ('t_event_inbox','t_event_inbox_pkey','subscriber event_id',true,NULL),
-                ('t_event_quarantine','t_event_quarantine_pkey','stream_name subscriber record_id',true,NULL),
-                ('t_event_redrive','t_event_redrive_pkey','event_id delivery_generation',true,NULL),
-                ('t_revoked_session','t_revoked_session_pkey','fingerprint',true,NULL)
+                ('t_event_inbox','t_event_inbox_pkey','subscriber event_id',true,true,NULL),
+                ('t_event_quarantine','t_event_quarantine_pkey','stream_name subscriber record_id',true,true,NULL),
+                ('t_event_redrive','t_event_redrive_pkey','event_id delivery_generation',true,true,NULL),
+                ('t_revoked_session','t_revoked_session_pkey','fingerprint',true,true,NULL),
+                ('t_revoked_session','idx_revoked_session_expiry','expires_at_epoch',false,false,NULL),
+                ('t_order','idx_order_close_due','payment_expires_at_ms id',false,false,
+                    'status::text = ''STOCK_CONFIRMED''::text AND fulfillment_status::text = ''PENDING''::text '
+                    || 'AND paid_at IS NULL AND pay_channel IS NULL AND pay_trade_no IS NULL '
+                    || 'AND close_failure_count < 3 AND payment_expires_at_ms IS NOT NULL')
             )
             SELECT NOT EXISTS (
                 SELECT 1 FROM relations r WHERE NOT EXISTS (
@@ -124,13 +131,20 @@ public final class VerifiedMigrationStrategy implements FlywayMigrationStrategy 
                         SELECT a.attname::text FROM pg_catalog.pg_attribute a
                         WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)
                 )
+            ) AND btrim(regexp_replace(
+                    pg_catalog.pg_get_viewdef(to_regclass('public.v_active_session'),true),
+                    '[[:space:]]+', ' ', 'g')) = (
+                'SELECT u.id AS user_id, u.username, u.tenant_id, u.role, u.security_revision, u.must_change_password '
+                || 'FROM t_user u JOIN t_tenant t ON t.tenant_id::text = u.tenant_id::text '
+                || 'WHERE u.status::text = ''ACTIVE''::text AND t.status::text = ''ACTIVE''::text;'
             ) AND NOT EXISTS (
                 SELECT 1 FROM keys k WHERE NOT EXISTS (
                     SELECT 1 FROM pg_catalog.pg_index i
                     WHERE i.indrelid=to_regclass(k.rel) AND i.indexrelid=to_regclass('public.' || k.idx)
-                      AND i.indisvalid AND i.indisready AND i.indislive AND i.indisunique
+                      AND i.indisvalid AND i.indisready AND i.indislive AND i.indisunique=k.is_unique
                       AND i.indisprimary=k.pk AND i.indimmediate
-                      AND pg_get_expr(i.indpred,i.indrelid,true) IS NOT DISTINCT FROM k.predicate
+                      AND regexp_replace(pg_get_expr(i.indpred,i.indrelid,true),'[[:space:]]+', ' ', 'g')
+                          IS NOT DISTINCT FROM k.predicate
                       AND ARRAY(SELECT pg_get_indexdef(i.indexrelid,n,true)
                                 FROM generate_series(1,i.indnkeyatts) n ORDER BY n) = string_to_array(k.cols,' ')
                 )

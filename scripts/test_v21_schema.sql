@@ -61,8 +61,18 @@ BEGIN
         RAISE EXCEPTION 'V9-V10 column contract mismatch' USING ERRCODE = 'P2103';
     END IF;
 
-    -- Verify index ownership, state, ordered keys, uniqueness and predicate presence.
-    -- Predicate semantics still require a separate behavior test.
+    -- The original V7 view did more than expose six columns. Under the pinned
+    -- pg_catalog search path both source tables must be qualified.
+    IF btrim(regexp_replace(pg_get_viewdef('public.v_active_session'::regclass, true),
+                           '[[:space:]]+', ' ', 'g')) IS DISTINCT FROM (
+        'SELECT u.id AS user_id, u.username, u.tenant_id, u.role, u.security_revision, u.must_change_password '
+        || 'FROM public.t_user u JOIN public.t_tenant t ON t.tenant_id::text = u.tenant_id::text '
+        || 'WHERE u.status::text = ''ACTIVE''::text AND t.status::text = ''ACTIVE''::text;'
+    ) THEN
+        RAISE EXCEPTION 'Active session view differs from V7' USING ERRCODE = 'P2105';
+    END IF;
+
+    -- Compare both partial-index predicates as well as their ordered keys.
     IF EXISTS (
         SELECT 1 FROM (VALUES
             ('t_order','uk_order_channel_receipt','tenant_id pay_channel pay_trade_no',true,true,false),
@@ -80,6 +90,14 @@ BEGIN
                AND i.indisvalid AND i.indisready AND i.indislive
                AND i.indisunique = spec.expected_unique AND i.indisprimary = spec.pk
                AND (i.indpred IS NOT NULL) = spec.partial
+               AND regexp_replace(pg_get_expr(i.indpred,i.indrelid,true),'[[:space:]]+', ' ', 'g')
+                   IS NOT DISTINCT FROM CASE spec.idx
+                       WHEN 'uk_order_channel_receipt' THEN 'pay_channel IS NOT NULL AND pay_trade_no IS NOT NULL'
+                       WHEN 'idx_order_close_due' THEN
+                           'status::text = ''STOCK_CONFIRMED''::text AND fulfillment_status::text = ''PENDING''::text '
+                           || 'AND paid_at IS NULL AND pay_channel IS NULL AND pay_trade_no IS NULL '
+                           || 'AND close_failure_count < 3 AND payment_expires_at_ms IS NOT NULL'
+                   END
                AND ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true)
                            FROM generate_series(1, i.indnkeyatts) k ORDER BY k)
                    = string_to_array(spec.cols, ' ')

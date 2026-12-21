@@ -62,12 +62,24 @@ class IsolatedMigrationIT {
             // Both catalogs now contain V1-V10 objects, so a column-only probe would be insufficient.
             assertThatThrownBy(() -> wrongRuntime.migrate(flyway)).isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("targets differ");
+            String sessionView = "CREATE OR REPLACE VIEW v_active_session AS SELECT u.id AS user_id, u.username,"
+                    + " u.tenant_id, u.role, u.security_revision, u.must_change_password"
+                    + " FROM t_user u JOIN t_tenant t ON t.tenant_id = u.tenant_id WHERE ";
             for (String change : new String[]{
                     "ALTER TABLE t_revoked_session RENAME TO missing_session",
                     "ALTER TABLE t_revoked_session ALTER COLUMN expires_at_epoch DROP NOT NULL",
                     "ALTER TABLE t_event_inbox RENAME COLUMN result TO other_result",
                     "ALTER TABLE t_order DROP CONSTRAINT uk_t_order_idempotency",
                     "DROP VIEW v_active_session",
+                    // Keep the same column names and grants, change only session eligibility.
+                    sessionView + "u.status='ACTIVE'",
+                    sessionView + "t.status='ACTIVE'",
+                    sessionView + "u.status='ACTIVE' OR t.status='ACTIVE'",
+                    sessionView.replace("u.role,", "'STAFF'::varchar(32) AS role,")
+                            + "u.status='ACTIVE' AND t.status='ACTIVE'",
+                    "DROP INDEX idx_revoked_session_expiry",
+                    "DROP INDEX idx_order_close_due; CREATE INDEX idx_order_close_due"
+                            + " ON t_order(payment_expires_at_ms,id) WHERE payment_expires_at_ms IS NOT NULL",
                     "DROP INDEX uk_order_channel_receipt; CREATE UNIQUE INDEX uk_order_channel_receipt"
                             + " ON t_order(tenant_id,pay_channel,pay_trade_no) WHERE pay_channel IS NOT NULL"
             }) {
@@ -129,7 +141,7 @@ class IsolatedMigrationIT {
             future.migrate();
             assertThatThrownBy(() -> strategy.migrate(flyway)).isInstanceOf(IllegalStateException.class);
             assertThat(future.info().applied()).hasSize(11);
-            System.out.println("MIGRATION21 upgrade=8-10 restart=10 guards=7 mismatched=2 ai_only=1 drift=6 acl=5 future=2");
+            System.out.println("MIGRATION21 upgrade=8-10 restart=10 guards=7 mismatched=2 ai_only=1 drift=12 acl=5 future=2");
         }
     }
 }
