@@ -20,7 +20,7 @@ const AgriQA = lazy(() => import('./components/AgriQA'));
 function ShopPage() {
   const [buyTarget, setBuyTarget] = useState<Product | null>(null);
   const [success, setSuccess] = useState<SuccessData | null>(null);
-  const { products, online, loading, error, busy, notice, reload, handleBuy } = useCatalog(setBuyTarget);
+  const { products, online, loading, error, busy, notice, reload, handleBuy, updatePending } = useCatalog(setBuyTarget);
 
   const handleOrderSuccess = (resp: OrderCheckoutResponse) => {
     if (buyTarget) setSuccess({ resp, product: buyTarget });
@@ -68,7 +68,7 @@ function ShopPage() {
             <button
               type="button"
               onClick={reload}
-              disabled={!online || busy}
+              disabled={updatePending || !online || busy}
               className="flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200 active:scale-95"
             >
               <RefreshCw size={12} />
@@ -76,12 +76,16 @@ function ShopPage() {
             </button>
           </div>
 
-          {online && !error && (busy || notice) && (
+          {!updatePending && online && !error && (busy || notice) && (
             <p role="status" className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
               {busy ? '正在核对价格和库存…' : notice}
             </p>
           )}
-          {!online ? (
+          {updatePending ? (
+            <p role="alert" className="mt-3 rounded-xl bg-amber-50 px-4 py-4 text-sm text-amber-900">
+              商店已更新。请先保留未提交的信息，再手动刷新页面核对商品。
+            </p>
+          ) : !online ? (
             <p className="mt-3 rounded-xl bg-white px-4 py-5 text-sm text-slate-600">
               暂时无法核对在售商品。联网后将自动刷新。
             </p>

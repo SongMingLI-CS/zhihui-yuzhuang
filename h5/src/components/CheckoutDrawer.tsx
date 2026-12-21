@@ -7,6 +7,7 @@ import { checkoutOrder, saveOrderCredential, toApiError } from '../lib/http';
 import { beginIntent, checkoutOutcome, clearIntent, hasValidQuote, ownsIntent, type PurchaseIntent } from '../lib/intent';
 import { DEMO_MODE, DEMO_RECEIVER, ORDER_SOURCE, TENANT_ID } from '../config';
 import { useToast } from './Toast';
+import { shellChanged, useShellUpdate } from '../hooks/useShellUpdate';
 import { Price } from './ProductCard';
 import ProductVisual from './ProductVisual';
 
@@ -32,6 +33,7 @@ export default function CheckoutDrawer({
   onSoldOut,
 }: CheckoutDrawerProps) {
   const { toast } = useToast();
+  const updatePending = useShellUpdate();
   const [recipientName, setRecipientName] = useState('');
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
@@ -89,7 +91,7 @@ export default function CheckoutDrawer({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!quoted) return;
+    if (shellChanged() || !quoted) return;
     const name = recipientName.trim();
     const tel = phone.trim();
     const addr = address.trim();
@@ -124,6 +126,8 @@ export default function CheckoutDrawer({
       receiverAddress: { recipientName: name, phone: tel, detailedAddress: addr },
     };
     const submit = async () => {
+      // An update can take control while waiting for the browser's checkout lock.
+      if (shellChanged()) return;
       let intent: PurchaseIntent;
       try {
         intent = beginIntent(window.localStorage, TENANT_ID, product.id);
@@ -223,7 +227,11 @@ export default function CheckoutDrawer({
           <div className="min-w-0 flex-1">
             <p className="line-clamp-1 text-[14px] font-bold text-slate-800">{product.spuName}</p>
             <p className="mt-0.5 text-[11px] text-slate-400">购买数量 1</p>
-            {quoted ? <Price value={product.price} /> : (
+            {updatePending ? (
+              <p role="alert" className="mt-1 text-xs text-amber-800">
+                商店已更新。{submitting ? '请等待提交结果，暂勿刷新或重复下单。' : '请先保留已填信息，再手动刷新页面核对商品。'}
+              </p>
+            ) : quoted ? <Price value={product.price} /> : (
               <p role="alert" className="mt-1 text-xs text-amber-800">暂无有效报价，请关闭并刷新商品后再确认。</p>
             )}
           </div>
@@ -301,10 +309,10 @@ export default function CheckoutDrawer({
           {/* 提交按钮：idle → submitting(抢购中…) → 成功/失败 */}
           <button
             type="submit"
-            disabled={submitting || !quoted}
+            disabled={updatePending || submitting || !quoted}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-red-500 to-orange-500 py-3.5 text-[15px] font-bold text-white shadow-lg shadow-red-500/25 transition active:scale-[0.98] disabled:opacity-70"
           >
-            {!quoted ? '等待有效报价' : submitting ? (
+            {updatePending && !submitting ? '刷新后重新确认' : !quoted ? '等待有效报价' : submitting ? (
               <>
                 <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
                   正在提交…

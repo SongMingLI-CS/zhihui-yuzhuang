@@ -23,6 +23,8 @@ export default defineConfig({
       },
       workbox: {
         navigateFallback: '/h5/index.html',
+        // Removing a runtime route alone leaves its responses in Cache Storage.
+        importScripts: ['retire-product-cache.js'],
         globPatterns: ['**/*.{js,css,html,svg,woff2}'],
         // API responses depend on the shop header. Never reuse a cached price or tenant catalog.
         runtimeCaching: [],
