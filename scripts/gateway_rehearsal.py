@@ -207,7 +207,7 @@ def gateway(lab, nginx, openssl):
             http_port, tls_port = plain.getsockname()[1], tls.getsockname()[1]
             (root / "fixture.conf").write_text(configuration(prod, lab.ports, http_port, tls_port), encoding="utf8")
             cmd = [nginx, "-p", root.as_posix() + "/", "-e", "stderr", "-c", "fixture.conf"]
-            subprocess.run([*cmd, "-t"], timeout=10, check=True, **launch)
+        subprocess.run([*cmd, "-t"], timeout=10, check=True, **launch)
         ports = {http_port, tls_port} if prod else {http_port}
         child = subprocess.Popen(cmd, **launch)
         try:

@@ -24,7 +24,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 /**
  * 阶段 C/D 端点契约测试：商家工作台商品查询（含下架可见）+ 政府只读聚合 + 平台管理。
  */
-@SpringBootTest
+@SpringBootTest(properties = "spring.datasource.url=jdbc:h2:mem:merchant_gov;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE")
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 class MerchantGovContractTest extends WebAuthTestSupport {

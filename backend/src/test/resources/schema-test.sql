@@ -243,11 +243,11 @@ CREATE TABLE IF NOT EXISTS t_event_redrive (
     PRIMARY KEY(event_id, delivery_generation)
 );
 
-CREATE TABLE t_revoked_session (
+CREATE TABLE IF NOT EXISTS t_revoked_session (
     fingerprint VARCHAR(64) PRIMARY KEY,
     expires_at_epoch BIGINT NOT NULL
 );
-CREATE INDEX idx_revoked_session_expiry ON t_revoked_session(expires_at_epoch);
+CREATE INDEX IF NOT EXISTS idx_revoked_session_expiry ON t_revoked_session(expires_at_epoch);
 
 CREATE OR REPLACE VIEW v_active_session AS
 SELECT u.id AS user_id, u.username, u.tenant_id, u.role, u.security_revision, u.must_change_password
