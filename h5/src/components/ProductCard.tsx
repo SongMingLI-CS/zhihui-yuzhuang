@@ -41,7 +41,7 @@ export default function ProductCard({ product, index, busy, onBuy }: ProductCard
 
   return (
     <article
-      className="animate-fade-in overflow-hidden rounded-[20px] border border-green-950/[0.07] bg-white shadow-[0_12px_32px_rgba(36,71,46,.07)]"
+      className="flex min-w-0 animate-fade-in flex-col overflow-hidden rounded-[20px] border border-green-950/[0.07] bg-white shadow-[0_12px_32px_rgba(36,71,46,.07)]"
       style={{ animationDelay: `${Math.min(index, 6) * 70}ms` }}
     >
       {/* 商品示意图 */}
@@ -56,7 +56,7 @@ export default function ProductCard({ product, index, busy, onBuy }: ProductCard
         )}
       </div>
 
-      <div className="p-3.5">
+      <div className="flex flex-1 flex-col p-3.5 md:p-4">
         <div className="flex flex-wrap items-center gap-1.5">
           {tags.map((t) => (
             <span
@@ -68,12 +68,12 @@ export default function ProductCard({ product, index, busy, onBuy }: ProductCard
           ))}
         </div>
 
-        <h3 className="mt-2 line-clamp-1 text-[15px] font-bold text-slate-800">{product.spuName}</h3>
-        <p className="mt-1 line-clamp-2 min-h-[34px] text-[12px] leading-relaxed text-slate-500">
+        <h3 className="mt-2 line-clamp-1 text-[15px] font-bold md:text-lg text-slate-800">{product.spuName}</h3>
+        <p className="mt-1 line-clamp-2 min-h-[34px] text-[12px] leading-relaxed text-slate-600 md:min-h-10 md:text-sm">
           {product.description || '商品示意图，详见商家登记资料'}
         </p>
 
-        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5">
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-1.5 pt-2.5">
           <div className="flex max-w-full flex-wrap items-baseline gap-1">
             <Price value={product.price} />
             {quoted && product.unit?.trim() && (

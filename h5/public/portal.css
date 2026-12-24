@@ -1,0 +1,104 @@
+/* 同源入口可独立访问两个站点。样式和插图由商店静态服务提供。 */
+:root {
+  color-scheme: light;
+  font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: #173926;
+  background: #f6f7ef;
+}
+* { box-sizing: border-box; }
+body {
+  width: min(1080px, 92%);
+  margin: auto;
+  padding: 0 0 24px;
+}
+header, aside, a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+header { padding: 32px 0; }
+header strong {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 23px;
+  letter-spacing: .08em;
+}
+header strong::before {
+  content: "";
+  width: 38px;
+  height: 38px;
+  background: url("./favicon.svg") center / contain no-repeat;
+}
+header span, footer { font-size: 14px; color: #536956; }
+section, aside {
+  padding-inline: clamp(24px, 5vw, 64px);
+  border-radius: 24px;
+}
+section {
+  padding-block: clamp(48px, 6.5vw, 86px);
+  color: #fffdf5;
+  background: linear-gradient(90deg, #123d2f 2%, #174833 37%, transparent 75%),
+    #164935 url("./fields.svg") right center / auto 100% no-repeat;
+}
+p, h1, h2 { margin: 0; }
+p { font-size: 16px; line-height: 1.9; }
+.region { color: #ffe6a6; font-size: 14px; letter-spacing: .15em; }
+h1 {
+  margin: 16px 0;
+  font-size: clamp(36px, 4.6vw, 60px);
+  line-height: 1.25;
+  letter-spacing: .035em;
+}
+a {
+  width: fit-content;
+  border-radius: 12px;
+  padding: 14px 24px;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+}
+a span { font-size: 1.3em; line-height: 1; }
+a:focus-visible { outline: 3px solid currentColor; outline-offset: 4px; }
+section a { margin-top: 32px; color: #163e2f; background: #ffda80; }
+section a:hover { background: #ffe5a2; }
+section a:focus-visible { outline-color: #fff; }
+aside {
+  padding-block: 32px;
+  margin-top: 20px;
+  border: 1px solid #dde5d9;
+  background: white;
+}
+h2 { font-size: 22px; }
+aside p { color: #526656; font-size: 15px; margin-top: 8px; }
+aside a { color: #174833; border: 1px solid #92aa96; }
+aside a:hover { background: #ebf3eb; }
+footer { text-align: center; padding: 30px 0 0; font-size: 13px; }
+footer span { margin-inline: 5px; }
+@media (max-width: 850px) {
+  section {
+    background-image: linear-gradient(90deg, #123d2f 5%, #174833 36%, transparent 94%), url("./fields.svg");
+    background-position: center, right -38px center;
+  }
+}
+@media (max-width: 640px) {
+  header { padding: 20px 2px; gap: 6px; }
+  header strong { font-size: 18px; gap: 7px; letter-spacing: .02em; }
+  header strong::before { width: 30px; height: 30px; }
+  header span { font-size: 11px; text-align: right; }
+  section, aside { border-radius: 18px; }
+  section {
+    padding-block: 32px 126px;
+    background-image: linear-gradient(#164935 0%, #164935 45%, transparent 86%), url("./fields.svg");
+    background-size: 100% 100%, 112% auto;
+    background-position: center, right bottom;
+  }
+  .region { font-size: 12px; }
+  h1 { font-size: clamp(30px, 8.5vw, 40px); margin-block: 12px; }
+  p, aside p { font-size: 14px; }
+  section a { margin-top: 20px; }
+  aside { margin-top: 14px; align-items: flex-start; flex-direction: column; padding-block: 22px; }
+  h2 { font-size: 18px; }
+  a { font-size: 15px; padding: 12px 18px; }
+}

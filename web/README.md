@@ -10,6 +10,10 @@
 - 网关路由：`/b/*` → `web:3000`（`basePath:'/b'`，浏览器直连同源网关 `/api/v1`、`/ai/v1`）
 - 会话：`HttpOnly+Secure+SameSite` Cookie（`yz_session`）+ CSRF 双提交（`yz_csrf` / `X-CSRF-Token`）；令牌仅存内存，`SessionGuard` 负责 `/b/*` 路由级会话守卫
 
+## 网站入口
+
+网关首页 `/` 同时提供商店和工作台链接。`/b` 由网关跳转到 `/b/` 一次，`/b/` 必须直接返回 HTTP 200，之后由浏览器核对会话。修改 Next.js 路由后请运行 `npm run test:e2e` 和同源网关验收，避免框架把带斜杠入口再次送回 `/b`。
+
 ## 角色分区
 
 | 角色 | 落地页 | 可见导航 |

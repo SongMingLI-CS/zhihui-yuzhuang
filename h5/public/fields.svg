@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 460" fill="none">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2=".1" y2="1">
+      <stop stop-color="#347559"/><stop offset=".66" stop-color="#b5bf79"/>
+    </linearGradient>
+    <linearGradient id="field" x1="0" x2=".25" y1="0" y2="1">
+      <stop stop-color="#d9ae55"/><stop offset="1" stop-color="#eccd70"/>
+    </linearGradient>
+    <g id="tree">
+      <path d="M-2 2v-36h4V2" fill="#214b39"/>
+      <path d="M0-72c-17 9-29 62 0 62S17-63 0-72" fill="#265f47"/>
+      <path d="M0-72v61c-29 0-17-52 0-61" fill="#337957"/>
+    </g>
+    <g id="home">
+      <path d="M0 0v-35l22-22 21 22V0" fill="#faefd2"/>
+      <path d="M43 0v-35h55V0" fill="#dbcea1"/>
+      <path d="m-5-34 26-27h54l28 27H42L21-55 1-34" fill="#214b3d"/>
+      <path d="M15 0v-21h11V0M51-24h12v12H51m24-12h12v12H75" fill="#58745a"/>
+    </g>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h720v460H0z"/>
+  <circle cx="540" cy="121" r="85" fill="#ffe49e" opacity=".09"/>
+  <circle cx="540" cy="121" r="60" fill="#ffdb81"/>
+  <path d="M260 147q140-3 171 0t91 5H270m280-47q48-4 104 0H550" stroke="#fff1cd" stroke-width="3" opacity=".52" stroke-linecap="round"/>
+  <path d="M0 274Q170 160 343 209t246-14q57-31 131-23v198H0" fill="#67935e"/>
+  <path d="M0 269q146-64 275-40t212 10q142-20 233 27v60H0" fill="#92a85d"/>
+  <path d="M261 102q10-5 17 8 4-14 16-12m24-21q7-3 13 5 2-10 13-10m56 44q7-4 12 5 5-11 15-9" stroke="#234e3c" stroke-width="3" stroke-linecap="round"/>
+  <use href="#tree" transform="translate(394 269) scale(.87)"/>
+  <use href="#tree" transform="translate(665 277) scale(1.55)"/>
+  <use href="#tree" transform="translate(693 282) scale(1.05)"/>
+  <use href="#home" transform="translate(414 270) scale(.76)"/>
+  <use href="#home" transform="translate(517 273) scale(1.12)"/>
+  <use href="#tree" transform="translate(499 278) scale(1.18)"/>
+  <use href="#tree" transform="translate(636 285) scale(.78)"/>
+  <path d="M0 295q135-65 368-34 72 14 202 9 84-5 150 10v180H0" fill="#69904f"/>
+  <path d="M0 291q262-70 600 88l-100 81H0" fill="url(#field)"/>
+  <path d="M720 300Q437 264 183 460h537" fill="#286244"/>
+  <path d="M720 316Q498 290 245 460m475-127Q523 315 313 460m407-106q-174-10-328 106m328-80q-127-9-242 80m242-47q-88-5-144 47" stroke="#549058" stroke-width="10"/>
+  <path d="M240 285q82 18 182 58m-270-51q122 34 209 79m-303-66q144 48 236 101M0 333q120 48 211 117" stroke="#b0863b" stroke-width="7" opacity=".66"/>
+  <path d="M0 351q131 10 295 109H0" fill="#204e38"/>
+</svg>

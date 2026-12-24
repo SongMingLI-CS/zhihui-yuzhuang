@@ -164,12 +164,13 @@ if [ "$http" != 200 ] || ! check_body products; then
     exit 1
 fi
 IDEM_KEY="verify_gateway_$(date +%Y%m%d%H%M%S)_$$"
+# 通过标准输入发送 UTF-8 JSON，避免 Windows curl 按本地代码页转换中文参数。
 checkout_body='{"orderSource":"H5_PRIVATE","remark":"网关端到端验证","items":[{"skuId":1001,"quantity":1,"expectedUnitPrice":68.00}],"receiverAddress":{"recipientName":"网关验证","phone":"13800138000","detailedAddress":"河南省周口市鹿邑县试量镇于庄村"}}'
-http="$(perform POST "${BASE_URL}/api/v1/orders/checkout" \
+http="$(printf '%s\n' "${checkout_body}" | perform POST "${BASE_URL}/api/v1/orders/checkout" \
     -H "Content-Type: application/json" \
     -H "X-Tenant-Id: ${TENANT_ID}" \
     -H "X-Idempotency-Key: ${IDEM_KEY}" \
-    --data "${checkout_body}")"
+    --data-binary @-)"
 code="$(get_code)"
 if [ "$http" = 200 ] && check_body checkout && verify_lookup; then
     pass "POST /orders/checkout 新建库存确认订单，凭原凭证查回同一笔订单，金额匹配"
@@ -189,11 +190,11 @@ if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1
 fi
 marketing_body='{"product_name":"于庄传统石磨小磨香油","selling_points":["古法初榨","无任何添加剂","芝麻原香浓郁"],"target_audience":"注重食品健康的家庭主妇","channel_preferences":["MOMENTS","RED_BOOK"]}'
-http="$(perform POST "${BASE_URL}/ai/v1/marketing/generate" \
+http="$(printf '%s\n' "${marketing_body}" | perform POST "${BASE_URL}/ai/v1/marketing/generate" \
     -H "Content-Type: application/json" \
     -H "@${MARKETING_HEADERS_FILE}" \
     -H "X-Idempotency-Key: mkt_${IDEM_KEY}" \
-    --data "${marketing_body}")"
+    --data-binary @-)"
 code="$(get_code)"
 if [ "$http" = 200 ] && check_body marketing; then
     pass "POST /marketing/generate 已创建待审核任务"

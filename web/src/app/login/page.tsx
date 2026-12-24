@@ -62,7 +62,7 @@ export default function LoginPage() {
           </span>
           <div>
             <h1 className="text-xl font-bold tracking-tight text-slate-900">{APP_SHORT}</h1>
-            <p className="mt-1 text-xs text-slate-400">数字产业中台与治理大脑 · 运营登录</p>
+            <p className="mt-1 text-sm text-slate-600">运营与治理工作台</p>
           </div>
         </div>
 
@@ -114,13 +114,15 @@ export default function LoginPage() {
           </button>
         </form>
 
-        <div className="mt-4 flex items-start gap-2 rounded-xl border border-dashed border-slate-200 bg-white/60 px-3 py-2.5 text-[11px] leading-relaxed text-slate-400">
+        <div className="mt-4 flex items-start gap-2 rounded-xl border border-dashed border-slate-200 bg-white/60 px-3 py-2.5 text-xs leading-relaxed text-slate-600">
           <ShieldCheck size={14} className="mt-0.5 shrink-0 text-brand-500" />
           <p>
-            账号由平台管理员发放，首次登录需修改初始密码。政府端、商家端与村委端按角色分区进入；
-            请勿共享账号。
+            账号由平台管理员发放，首次登录需修改初始密码。请勿共享账号。
           </p>
         </div>
+        <a href="/" className="mx-auto mt-5 block w-fit rounded px-3 py-2 text-sm font-medium text-brand-800 hover:underline">
+          <span aria-hidden="true">← </span>返回智汇于庄首页
+        </a>
       </div>
     </main>
   );

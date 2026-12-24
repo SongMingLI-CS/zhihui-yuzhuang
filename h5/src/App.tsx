@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState } from 'react';
 import { useCatalog } from './hooks/useCatalog';
-import { AlertCircle, BadgeCheck, MapPin, RefreshCw, ShoppingBasket, Sprout, Truck, Wheat } from 'lucide-react';
+import { AlertCircle, MapPin, RefreshCw, ShoppingBasket, Wheat } from 'lucide-react';
 import TopBar from './components/TopBar';
 import HeroBanner from './components/HeroBanner';
 import CountdownStrip from './components/CountdownStrip';
@@ -38,32 +38,31 @@ function ShopPage() {
       <TopBar />
       <OfflineNotice online={online} />
 
-      <div className="shop-layout">
-        <aside className="origin-story" aria-label="于庄助农项目介绍">
-          <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-emerald-50"><Sprout size={14} />河南 · 周口 · 鹿邑</span>
-          <p className="mt-8 text-xs font-semibold uppercase tracking-[0.24em] text-amber-300">FROM FIELD TO TABLE</p>
-          <h1 className="mt-3 text-4xl font-bold leading-[1.18] tracking-[-0.04em] text-white">一份好物，<br />一条更短的助农链路。</h1>
-          <p className="mt-5 max-w-md text-sm leading-7 text-emerald-100/80">浏览在售商品，核对价格与库存，提交后在订单中心查看履约进度。</p>
-          <div className="mt-9 grid max-w-md grid-cols-3 gap-3">
-            <span className="origin-stat"><BadgeCheck size={18} />商品资料</span>
-            <span className="origin-stat"><Truck size={18} />配送进度</span>
-            <span className="origin-stat"><MapPin size={18} />订单查询</span>
+      <main className="shop-layout pb-8 md:pb-4">
+        <div className="md:hidden"><HeroBanner /></div>
+        <header className="origin-story">
+          <div className="relative z-10">
+            <p className="flex items-center gap-1.5 text-xs font-medium text-amber-200">
+              <MapPin size={14} aria-hidden="true" /> 河南 · 周口 · 鹿邑县试量镇
+            </p>
+            <h1 className="mt-2 text-3xl font-bold tracking-tight text-white">于庄农产品商店</h1>
           </div>
-        </aside>
-        <div className="shop-column">
-      <main className="mx-auto w-full max-w-[430px] pb-20">
-        <HeroBanner />
-        <CountdownStrip />
+          <p className="relative z-10 max-w-xs text-sm leading-6 text-emerald-50">
+            价格和库存以提交时核对的结果为准。若提交时断网，请先到订单中心恢复原订单。
+          </p>
+          <Wheat aria-hidden="true" className="absolute -bottom-8 left-[41%] h-44 w-44 rotate-12 text-white/[0.06]" />
+        </header>
+        <div className="md:hidden"><CountdownStrip /></div>
 
         {/* 商品流 */}
-        <section className="px-4 pt-4">
+        <section id="catalog" tabIndex={-1} className="scroll-mt-16 px-4 pt-4 md:pt-6">
           <div className="flex items-end justify-between">
             <div>
-              <h2 className="flex items-center gap-1.5 text-[17px] font-extrabold text-slate-800">
+              <h2 className="flex items-center gap-1.5 text-[17px] font-extrabold text-slate-800 md:text-xl">
                 <ShoppingBasket size={18} className="text-green-600" />
                 在售农产品
               </h2>
-              <p className="mt-1 text-[11px] text-slate-400">请核对商品单价、规格与可售库存</p>
+              <p className="mt-1 text-[11px] text-slate-600 md:text-xs">请核对商品单价、规格与可售库存</p>
             </div>
             <button
               type="button"
@@ -90,7 +89,7 @@ function ShopPage() {
               暂时无法核对在售商品。联网后将自动刷新。
             </p>
           ) : loading ? (
-            <div className="mt-3 space-y-3">
+            <div className="catalog-grid mt-3">
               {[0, 1, 2].map((i) => (
                 <div key={i} className="overflow-hidden rounded-2xl bg-white ring-1 ring-slate-900/5">
                   <div className="aspect-[5/3] w-full animate-shimmer bg-gradient-to-r from-slate-100 via-slate-200/70 to-slate-100 bg-[length:200%_100%]" />
@@ -127,7 +126,7 @@ function ShopPage() {
               <p className="mt-2 text-[14px] font-semibold text-slate-500">本店暂无在售商品</p>
             </div>
           ) : (
-            <div className="mt-3 space-y-3">
+            <div className="catalog-grid mt-3">
               {products.map((p, i) => (
                 <ProductCard key={p.id} product={p} index={i} busy={busy} onBuy={handleBuy} />
               ))}
@@ -139,7 +138,7 @@ function ShopPage() {
       {/* 订单中心：本人订单查询 / 物流 / 取消（订单号 + 查询凭证） */}
       <OrderCenter />
 
-      <footer className="mx-auto w-full max-w-[430px] px-4 pb-10">
+      <footer className="mx-auto w-full max-w-[430px] px-4 pb-10 md:max-w-[760px]">
         <div className="mt-6 flex items-center justify-center gap-1.5 text-[11px] text-slate-400">
           <Wheat size={12} className="text-green-500" />
           智汇于庄 · 特色产业数字助农 · 让乡村好物直达城市
@@ -148,8 +147,6 @@ function ShopPage() {
           {DEMO_MODE
             ? '演示模式 · 商品与订单数据用于功能演示，请勿作为真实交易依据'
             : '商品与订单数据来自平台数据库；请勿在公开场合泄露订单查询凭证'}
-          <br />
-          本页面经由统一网关 /h5/ 反向代理至 h5 服务
         </p>
 
         <details className="mt-3 rounded-xl border border-slate-200 bg-white px-3 py-2">
@@ -178,8 +175,6 @@ function ShopPage() {
           </div>
         </details>
       </footer>
-        </div>
-      </div>
 
       {/* 确认下单抽屉 */}
       <Suspense fallback={null}>{buyTarget && <CheckoutDrawer

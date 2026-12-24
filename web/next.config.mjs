@@ -10,6 +10,8 @@
 const nextConfig = {
   // 网关以 /b/ 前缀反代本服务（对应 B 端入口 http://host/b/）
   basePath: '/b',
+  // Nginx 将 /b 规范化到 /b/，避免 Next.js 再把根入口重定向回 /b。
+  skipTrailingSlashRedirect: true,
   // 独立输出：产出 .next/standalone（含最小 server.js 与 node_modules），
   // 便于轻量容器托管 / 宿主构建后打包产物分发（规避镜像拉取受限场景）。
   output: 'standalone',

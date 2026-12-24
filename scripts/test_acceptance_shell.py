@@ -124,8 +124,21 @@ curl() {
         IFS= read -r line || [ -n "$line" ] || return 96
         [[ "$line" == *"$CHECK_NO"* && "$line" == *"$CHECK_PROOF"* ]] || return 97
     fi
-    if [ "$kind" = qa ]; then
-        [[ "$body" != *打药* ]] || return 98
+    # Native curl on Windows can re-encode non-ASCII argv. Require original UTF-8 bytes on stdin.
+    case "$kind" in
+        checkout|qa|marketing)
+            [ "$method" = POST ] && [ "$body" = "@-" ] || return 98
+            IFS= read -r body || [ -n "$body" ] || return 99
+            case "$kind" in
+                checkout) [[ "$body" == *于庄村* ]] || return 100;;
+                qa) [[ "$body" == *小麦赤霉病* && "$body" != *打药* ]] || return 101;;
+                marketing) [[ "$body" == *小磨香油* ]] || return 102;;
+            esac
+            ;;
+    esac
+    if [ "$endpoint" = /b/ ] && [ "$CASE" = web_redirect ]; then
+        printf 308
+        return 0
     fi
     cat "$kind.json" > "$dest"
     if [ "$kind" = checkout ]; then
@@ -181,7 +194,7 @@ class OfflineShell(unittest.TestCase):
                 self.assertEqual(lines.count("POST checkout"),1)
             if scenario in {"no_shop","no_gateway"}:
                 self.assertFalse(lines)
-            if scenario in {"empty","wrong_shop","wrong_price","wrong_id","missing_revision","shared_target","fractional_price","bad_backend","bad_ai","missing_db"}:
+            if scenario in {"empty","wrong_shop","wrong_price","wrong_id","missing_revision","shared_target","fractional_price","bad_backend","bad_ai","missing_db","web_redirect"}:
                 self.assertFalse(any(line.startswith("POST") for line in lines))
             if scenario in {"replay","http409","timeout","broken","wrong_order","lookup_leak"}:
                 self.assertNotIn("POST marketing", lines)
@@ -192,7 +205,7 @@ class OfflineShell(unittest.TestCase):
     def test_acceptance(self):
         for script,extra in [
             ("verify_gateway",["empty","wrong_price","wrong_shop","wrong_id","missing_channel","unpersisted","no_identity"]),
-            ("verify_all_stack",["empty","wrong_price","wrong_shop","wrong_id","wrong_source","wrong_version","unreferenced_target",
+            ("verify_all_stack",["web_redirect","empty","wrong_price","wrong_shop","wrong_id","wrong_source","wrong_version","unreferenced_target",
                                  "refused","evidence","no_target","unverified_answer","missing_claim"]),
         ]:
             for case in ["ok","missing_revision","shared_target","fractional_price","replay","http409","timeout","broken","wrong_order","lookup_leak","bad_backend","bad_ai","missing_db","no_shop","no_gateway",*extra]:

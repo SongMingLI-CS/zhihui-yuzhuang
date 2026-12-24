@@ -110,7 +110,7 @@ bash scripts/verify_gateway.sh              # 5 项端到端：网关/后端/AI/
 
 浏览器访问（云主机需在安全组放行 TCP 80）：
 
-- `http://<EIP>/` 网关状态页
+- `http://<EIP>/` 网站首页，`/healthz` 为网关存活探针
 - `http://<EIP>/h5/` C 端轻量 H5
 - `http://<EIP>/b/` B 端数据大屏
 

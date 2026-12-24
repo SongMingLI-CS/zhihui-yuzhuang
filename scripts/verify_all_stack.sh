@@ -7,7 +7,7 @@
 #   2) GET  /api/v1/healthz            backend 真实 Postgres 期望 200 + code=00000
 #   3) GET  /ai/v1/healthz             ai-service 真实 PG   期望 200 + code=00000
 #   4) GET  /h5/                       C 端轻量 H5 首页      期望 HTTP 200（非 404）
-#   5) GET  /b/                        B 端数据大屏首页      期望 HTTP 200/3xx（非 404）
+#   5) GET  /b/                        B 端数据大屏首页      期望 HTTP 200（防止循环重定向）
 #   6) GET  /api/v1/products           特产列表（租户∪global）期望 3 款规范 SKU 在售含真实库存
 #   7) POST /api/v1/orders/checkout    下单闭环（CAS + 幂等） 期望 200 code=00000 + orderNo
 #   8) POST /ai/v1/qa/ask              农技 RAG 问答         期望 200 code=00000 + 非空 citations
@@ -105,12 +105,12 @@ record() {
 pass() { printf '%s[PASS]%s %s\n' "${GREEN}" "${NC}" "$1"; }
 fail() { printf '%s[FAIL]%s %s\n' "${RED}" "${NC}" "$1"; }
 
-# Only the static H5 surface has no JSON health contract.
+# Entry pages must respond directly. A 3xx can loop between the proxy and Next.js.
 wait_ok() {
     local check="$1" max_wait="$2" url="$3" waited=0 http
     while [ "$waited" -lt "$max_wait" ]; do
         http="$(perform GET "$url")"
-        if [ "$http" = "200" ] && { [ "$check" = h5 ] || check_body "$check"; }; then
+        if [ "$http" = "200" ] && { [ "$check" = page ] || check_body "$check"; }; then
             return 0
         fi
         waited=$((waited + WAIT_STEP))
@@ -175,7 +175,7 @@ fi
 # ============================================================
 echo
 echo "${BOLD}[4/8] GET /h5/${NC}"
-if wait_ok "h5" "${WEB_WAIT}" "${BASE_URL}/h5/"; then
+if wait_ok "page" "${WEB_WAIT}" "${BASE_URL}/h5/"; then
     pass "GET /h5/ -> HTTP 200（C 端 H5 可访问）"
     record 4 "GET /h5/ C 端 H5 首页" "PASS"
 else
@@ -186,30 +186,17 @@ fi
 
 # ============================================================
 # 5) B 端数据大屏首页（网关 /b/ -> Next.js）
-#    200 或 3xx 重定向均视为可达；404 视为失败
+#    管理端应直接返回页面。仅检查重定向状态会漏掉 /b/ 与 /b 之间的循环。
 # ============================================================
 echo
 echo "${BOLD}[5/8] GET /b/${NC}"
-http=""
-waited=0
-while [ "${waited}" -lt "${WEB_WAIT}" ]; do
-    http="$(perform GET "${BASE_URL}/b/")"
-    case "${http}" in
-        200|301|302|307|308) break ;;
-    esac
-    waited=$((waited + WAIT_STEP))
-    sleep "${WAIT_STEP}"
-done
-case "${http}" in
-    200|301|302|307|308)
-        pass "GET /b/ -> HTTP ${http}（B 端大屏可访问）"
-        record 5 "GET /b/ B 端大屏首页" "PASS"
-        ;;
-    *)
-        fail "GET /b/ -> HTTP ${http:-timeout/refused}（期望 200/3xx，非 404）"
-        record 5 "GET /b/ B 端大屏首页" "FAIL"
-        ;;
-esac
+if wait_ok "page" "${WEB_WAIT}" "${BASE_URL}/b/"; then
+    pass "GET /b/ -> HTTP 200（管理端入口直接返回页面）"
+    record 5 "GET /b/ B 端大屏首页" "PASS"
+else
+    fail "GET /b/ 未直接返回 HTTP 200，请核对网关与 Next.js 的路径配置"
+    record 5 "GET /b/ B 端大屏首页" "FAIL"
+fi
 
 # ============================================================
 # 6) 特产商品列表：租户∪global 共 3 款规范 SKU 在售、含真实库存
@@ -238,12 +225,13 @@ if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1
 fi
 IDEM_KEY="verify_stack_$(date +%Y%m%d%H%M%S)_$$"
+# 通过标准输入发送 UTF-8 JSON，避免 Windows curl 按本地代码页转换中文参数。
 checkout_body='{"orderSource":"H5_PRIVATE","remark":"全栈集成验证","items":[{"skuId":1001,"quantity":1,"expectedUnitPrice":68.00}],"receiverAddress":{"recipientName":"集成验证","phone":"13800138000","detailedAddress":"河南省周口市鹿邑县试量镇于庄村"}}'
-http="$(perform POST "${BASE_URL}/api/v1/orders/checkout" \
+http="$(printf '%s\n' "${checkout_body}" | perform POST "${BASE_URL}/api/v1/orders/checkout" \
     -H "Content-Type: application/json" \
     -H "X-Tenant-Id: ${TENANT_ID}" \
     -H "X-Idempotency-Key: ${IDEM_KEY}" \
-    --data "${checkout_body}")"
+    --data-binary @-)"
 code="$(get_code)"
 if [ "$http" = 200 ] && check_body checkout && verify_lookup; then
     pass "POST /orders/checkout 新建库存确认订单，凭原凭证查回同一笔订单，金额匹配"
@@ -264,10 +252,10 @@ if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1
 fi
 qa_body='{"question":"小麦赤霉病的田间观察要点有哪些","category":"DISEASE_PEST"}'
-http="$(perform POST "${BASE_URL}/ai/v1/qa/ask" \
+http="$(printf '%s\n' "${qa_body}" | perform POST "${BASE_URL}/ai/v1/qa/ask" \
     -H "Content-Type: application/json" \
     -H "X-Tenant-Id: ${TENANT_ID}" \
-    --data "${qa_body}")"
+    --data-binary @-)"
 code="$(get_code)"
 qa_check=qa
 [ "${QA_REQUIRE_GENERATED:-0}" = 1 ] && qa_check=generated

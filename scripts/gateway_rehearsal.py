@@ -30,8 +30,8 @@ HOST = "127.0.0.1"
 # Pin reviewed executable configuration, including includes. Do not run arbitrary
 # directives or silently forward to a newly added upstream on template drift.
 REVIEWED = {
-    "nginx.conf": "ee705ee1cb7eec155130257db2018c0def6309b6ff7d2ffcb3e8eab4d6ac5113",
-    "nginx.prod.conf.template": "16a1205e92b768d71119613a9c54885f1f9e79959fb54ee62f53be9d19dc96ea",
+    "nginx.conf": "fe9a854fd81d6f125edbdf900b28d963904d12daa8d1b340e546b491476f18e2",
+    "nginx.prod.conf.template": "72bd2658869823f93f46f7ebe32806458e1e7467677c7ca95c2e424e5c230b21",
     "proxy-common.inc": "0ffb6d390274d94d3788e4e66a9e44fd6052c5e666639a2fb6b16bf7371a41de",
 }
 STREAM = "/api/v1/events/stream"
@@ -259,6 +259,11 @@ def run_cases(lab, connect):
                 if path == STREAM:
                     require(reply.headers.get_content_type() == "text/event-stream"
                             and reply.read(16) == b"id: 9\ndata: {}\n\n", "unbuffered first frame")
+                elif path == "/":
+                    portal = reply.read(8192).decode("utf-8")
+                    require(reply.headers.get_content_type() == "text/html"
+                            and '<a href="/h5/">' in portal and '<a href="/b/">' in portal,
+                            "site navigation")
                 elif expected == 301:
                     require(reply.headers.get("Location") == "https://fixture.invalid" + path, "redirect")
                 elif app and expected in (200, 403):
@@ -275,6 +280,7 @@ def run_cases(lab, connect):
 
     if prod:
         request("/h5/", 301, plain=True)
+    request("/", 200)
     request("/healthz", 200)
     request("/h5/", 200, "h5")
     request("/b/", 200, "b")

@@ -74,6 +74,17 @@ class Gateway(unittest.TestCase):
     def test_routes(self):
         self.assertEqual(len(check_routes()), 2*len(destinations()))
 
+    def test_portal(self):
+        # Keep both links available without requiring the other application to be up.
+        pages = [resolve(render(prod), "/").strip() for prod in (False, True)]
+        self.assertEqual(pages[0], pages[1])
+        self.assertIn("return 200", pages[0])
+        self.assertEqual(re.findall(r'<a href="([^"]+)"', pages[0]), ["/h5/", "/b/"])
+        self.assertNotIn("proxy_pass", pages[0])
+        self.assertIn('href="/h5/portal.css"', pages[0])
+        for asset in ("portal.css", "fields.svg", "favicon.svg"):
+            self.assertTrue((ROOT / "h5" / "public" / asset).is_file())
+
     def test_stream_and_upload(self):
         for prod in (False,True):
             blocks=render(prod)

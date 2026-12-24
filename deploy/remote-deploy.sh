@@ -304,7 +304,7 @@ HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo
 echo "----------------------------------------------"
 printf '%s%s[部署完成] 智汇于庄已上线%s\n' "${GREEN}" "${BOLD}" "${NC}"
-echo "  网关状态页   : http://${HOST_IP}:${GATEWAY_PORT}/"
+echo "  网站首页     : http://${HOST_IP}:${GATEWAY_PORT}/"
 echo "  C 端 H5      : http://${HOST_IP}:${GATEWAY_PORT}/h5/"
 echo "  B 端数据大屏 : http://${HOST_IP}:${GATEWAY_PORT}/b/"
 echo "  业务后端 API : http://${HOST_IP}:${GATEWAY_PORT}/api/v1/healthz"

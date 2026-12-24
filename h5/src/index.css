@@ -41,61 +41,53 @@
 @layer components {
   .shop-layout {
     width: 100%;
-    max-width: 1120px;
-    margin-inline: auto;
   }
-  .shop-column {
-    min-width: 0;
+  .shop-layout, #order-center {
+    max-width: 430px;
+    margin-inline: auto;
   }
   .origin-story {
     display: none;
   }
-  .origin-stat {
-    display: flex;
-    min-height: 84px;
-    flex-direction: column;
-    align-items: flex-start;
-    justify-content: center;
-    gap: 9px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 16px;
-    background: rgba(255, 255, 255, 0.07);
-    padding: 14px;
-    color: rgba(236, 253, 245, 0.9);
-    font-size: 12px;
-    font-weight: 600;
+  .catalog-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
   }
-  @media (min-width: 1024px) {
+  #order-center {
+    scroll-margin-top: 64px;
+  }
+  @media (min-width: 768px) {
     .shop-layout {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 430px;
-      gap: 56px;
-      align-items: start;
-      padding: 34px 24px 60px;
+      max-width: 1120px;
+      padding: 24px 8px 0;
     }
     .origin-story {
-      position: sticky;
-      top: 92px;
-      display: block;
-      min-height: 610px;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 32px;
+      margin-inline: 16px;
       overflow: hidden;
-      border-radius: 28px;
-      background:
-        radial-gradient(circle at 85% 10%, rgba(218, 170, 66, 0.28), transparent 16rem),
-        linear-gradient(145deg, #174f33, #103c29);
-      padding: 52px 48px;
-      box-shadow: 0 28px 70px rgba(19, 59, 39, 0.2);
+      border-radius: 20px;
+      background: radial-gradient(circle at 90% 0%, rgba(216, 171, 66, 0.18), transparent 22rem),
+        linear-gradient(120deg, #103c29, #206742);
+      padding: 26px 32px;
     }
-    .origin-story::after {
-      content: '';
-      position: absolute;
-      right: -110px;
-      bottom: -120px;
-      width: 330px;
-      height: 330px;
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-radius: 50%;
-      box-shadow: 0 0 0 42px rgba(255, 255, 255, 0.025), 0 0 0 84px rgba(255, 255, 255, 0.018);
+    .catalog-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+    }
+    #order-center {
+      max-width: 760px;
+      margin-inline: auto;
+      padding-top: 20px;
+    }
+  }
+  @media (min-width: 1024px) {
+    .catalog-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
     }
   }
 }

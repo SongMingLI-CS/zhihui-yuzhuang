@@ -38,6 +38,38 @@ test.beforeEach(async ({ page }) => {
 
 test.afterEach(async ({ page }) => expect(browserErrors.get(page) ?? [], '浏览器控制台不应出现错误').toEqual([]));
 
+test('管理端根入口直接返回页面，避免与网关来回跳转', async ({ request }) => {
+  const response = await request.get('/b/', { maxRedirects: 0 });
+  expect(response.status()).toBe(200);
+  expect(response.headers()['content-type']).toContain('text/html');
+});
+
+test('商店商品随窗口宽度分列，桌面导航能到达商品和订单', async ({ page }) => {
+  const catalog = ['小磨香油', '手工挂面', '小麦粉'].map((spuName, i) => ({
+    id: i + 1, skuCode: 'SKU-' + i, spuName, price: 20 + i, stock: 12, status: 'ON_SALE',
+    tenantId, version: 1, description: '合成商品', imageUrl: '',
+  }));
+  await page.route('**/api/v1/products*', reply(catalog));
+  await page.goto(h5);
+  const products = page.locator('#catalog article');
+  await expect(products).toHaveCount(3);
+  await expect(page.getByRole('button', { name: /立即下单/ })).toHaveCount(3);
+  const width = await page.evaluate(() => document.documentElement.clientWidth);
+  const columns = await products.evaluateAll(items =>
+    new Set(items.map(item => Math.round(item.getBoundingClientRect().left))).size);
+  expect(columns).toBe(width >= 1024 ? 3 : width >= 768 ? 2 : 1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  if (width >= 768) {
+    const nav = page.getByRole('navigation', { name: '商店导航' });
+    await nav.getByRole('link', { name: '我的订单' }).click();
+    await expect(page).toHaveURL(/#order-center$/);
+    await expect(page.locator('#order-center')).toBeInViewport();
+    await nav.getByRole('link', { name: '选购商品' }).click();
+    await expect(page).toHaveURL(/#catalog$/);
+    await expect(products.first()).toBeInViewport();
+  }
+});
+
 test('B 端按已审核的资料检索，核对生成的全文后才能批准该版本', async ({ page }) => {
   const input = { product_name: '合成样品', selling_points: ['合成原料'], target_audience: null,
     channel_preferences: ['MOMENTS', 'RED_BOOK', 'LIVESTREAM'] };

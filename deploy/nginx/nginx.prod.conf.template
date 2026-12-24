@@ -83,10 +83,35 @@ server {
     client_max_body_size 5m;
     server_tokens off;
 
-    # ---- 人工入口页 ----
+    # 两个入口保持同源。即使某一端停服，另一端仍可从根路径进入。
     location = / {
         default_type text/html;
-        return 200 '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>智汇于庄</title></head><body style="font-family:sans-serif;margin:2rem"><h2>智汇于庄 · 统一入口</h2><ul><li><a href="/h5/">消费者端 H5</a></li><li><a href="/b/">管理端（商家/村委/政府/平台）</a></li><li><a href="/healthz">网关存活探针</a></li></ul></body></html>';
+        return 200 '<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>智汇于庄 · 于庄村农产品与农技服务</title>
+  <link rel="icon" href="/h5/favicon.svg">
+  <link rel="stylesheet" href="/h5/portal.css">
+</head>
+<body>
+  <header><strong>智汇于庄</strong><span>河南 · 周口 · 鹿邑县试量镇</span></header>
+  <main>
+    <section>
+      <p class="region">于庄村 · 农产品与农技服务</p>
+      <h1>于庄农产品商店</h1>
+      <p>选购本地农产品，查询订单进度，<br>也可以在店内查阅农技资料。</p>
+      <a href="/h5/">进入商店 <span aria-hidden="true">→</span></a>
+    </section>
+    <aside>
+      <div><h2>运营与治理工作台</h2><p>合作社、村委、政府和平台工作人员请用授权账号登录。</p></div>
+      <a href="/b/">进入工作台 <span aria-hidden="true">→</span></a>
+    </aside>
+  </main>
+  <footer>智汇于庄 <span>·</span> 鹿邑县试量镇于庄村</footer>
+</body>
+</html>';
     }
     location = /healthz {
         default_type text/plain;
